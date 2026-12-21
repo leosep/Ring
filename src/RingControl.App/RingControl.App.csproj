@@ -11,7 +11,7 @@
     <RootNamespace>RingControl.App</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>..\..\assets\ringcontrol.ico</ApplicationIcon>
-    <Version>1.0.1</Version>
+    <Version>1.0.2</Version>
     <Company>RingControl</Company>
     <Product>RingControl</Product>
     <Description>Monitoring and NVR for Ring cameras and doorbells.</Description>

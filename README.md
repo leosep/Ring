@@ -48,7 +48,7 @@ NVR and control panel for **Ring** cameras and doorbells, featuring:
 
 ## Windows Installation
 
-1. Download `RingControlSetup-1.0.1.exe` from the [latest release](https://github.com/leosep/Ring/releases/latest).
+1. Download `RingControlSetup-1.0.2.exe` from the [latest release](https://github.com/leosep/Ring/releases/latest).
 2. Run it and choose the folder (default `%LOCALAPPDATA%\Programs\RingControl`), shortcuts, and whether to start the NVR on login.
 3. Click **Install**. No administrator privileges required.
 4. Open RingControl and sign in with your Ring account (2FA code included).
@@ -56,7 +56,7 @@ NVR and control panel for **Ring** cameras and doorbells, featuring:
 Silent installation (e.g., for deployments):
 
 ```powershell
-.\RingControlSetup-1.0.1.exe /S --autostart --no-launch
+.\RingControlSetup-1.0.2.exe /S --autostart --no-launch
 ```
 
 Installer options:
@@ -73,7 +73,7 @@ Installer options:
 | `--uninstall` | Uninstall |
 | `--purge` | On uninstall, also delete config and session |
 
-A portable version `RingControl-1.0.1-win-x64.zip` is also generated, which doesn't write to the registry.
+A portable version `RingControl-1.0.2-win-x64.zip` is also generated, which doesn't write to the registry.
 
 Uninstall: **Settings → Apps → RingControl**, or
 
@@ -259,7 +259,7 @@ dotnet build RingControl.sln -c Release
 Windows (installer + portable):
 
 ```powershell
-.\build\publish-windows.ps1 -Version 1.0.1
+.\build\publish-windows.ps1 -Version 1.0.2
 ```
 
 Linux:

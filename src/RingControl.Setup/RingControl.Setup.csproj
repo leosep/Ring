@@ -15,7 +15,7 @@
     <AssemblyName>RingControlSetup</AssemblyName>
     <RootNamespace>RingControl.Setup</RootNamespace>
     <ApplicationIcon>..\..\assets\ringcontrol.ico</ApplicationIcon>
-    <Version>1.0.1</Version>
+    <Version>1.0.2</Version>
     <Authors>RingControl</Authors>
     <Company>RingControl</Company>
     <Product>RingControl</Product>

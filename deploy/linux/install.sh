@@ -13,7 +13,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SERVICE="ringcontrol-nvr"
-VERSION="${VERSION:-1.0.1}"
+VERSION="${VERSION:-1.0.2}"
 
 MODE="auto"
 PREFIX=""
@@ -34,7 +34,7 @@ Usage: install.sh [options]
   --no-start             Do not start the service when done
   -h, --help             Show this help
 
-Variables: VERSION (default 1.0.1)
+Variables: VERSION (default 1.0.2)
 EOF
 }
 
