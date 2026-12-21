@@ -83,6 +83,7 @@ else
 fi
 
 CONFIG_DIR="$TARGET_HOME/.config/ringcontrol"
+STATE_DIR="$TARGET_HOME/.local/state/ringcontrol"
 RECORDINGS="${RECORDINGS:-$TARGET_HOME/Videos/RingControl}"
 
 case "$(uname -m)" in
@@ -120,8 +121,10 @@ install -d -m 755 "$(dirname "$BIN_LINK")"
 ln -sf "$PREFIX/ringcontrol" "$BIN_LINK"
 
 echo "==> Preparing folders"
-install -d -m 700 -o "$TARGET_USER" -g "$TARGET_GROUP" "$CONFIG_DIR" 2>/dev/null || install -d -m 700 "$CONFIG_DIR"
-install -d -m 755 -o "$TARGET_USER" -g "$TARGET_GROUP" "$RECORDINGS" 2>/dev/null || install -d -m 755 "$RECORDINGS"
+# Created as the user that runs the NVR: with sudo, "install -d" would leave root-owned
+# parents (~/.config, ~/Videos) that the user's own programs can no longer write to.
+run_as_user mkdir -p "$CONFIG_DIR" "$STATE_DIR/logs" "$RECORDINGS"
+chmod 700 "$CONFIG_DIR" 2>/dev/null || true
 
 if [ "$DO_LOGIN" = "1" ] && [ ! -f "$CONFIG_DIR/session.dat" ]; then
     if [ -t 0 ]; then
@@ -145,7 +148,7 @@ install -d -m 755 "$UNIT_DIR"
 
 ROOT_ARG=""
 if [ -n "${RECORDINGS:-}" ]; then
-    ROOT_ARG=" --root $RECORDINGS"
+    ROOT_ARG=" --root \"$RECORDINGS\""
 fi
 
 sed \
@@ -154,6 +157,7 @@ sed \
     -e "s|@GROUP@|$TARGET_GROUP|g" \
     -e "s|@HOME@|$TARGET_HOME|g" \
     -e "s|@CONFIG_DIR@|$CONFIG_DIR|g" \
+    -e "s|@STATE_DIR@|$STATE_DIR|g" \
     -e "s|@RECORDINGS@|$RECORDINGS|g" \
     -e "s|@ROOT_ARG@|$ROOT_ARG|g" \
     "$ROOT/deploy/linux/ringcontrol-nvr.service" > "$UNIT_DIR/$SERVICE.service"
@@ -164,6 +168,7 @@ if [ "$MODE" = "user" ]; then
         -e "/^User=/d" \
         -e "/^Group=/d" \
         -e "/^ProtectHome=/d" \
+        -e "s|^WantedBy=multi-user.target|WantedBy=default.target|" \
         "$UNIT_DIR/$SERVICE.service"
 fi
 

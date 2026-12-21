@@ -92,9 +92,20 @@ internal static class MediaCommands
 
             lastDraw = now;
             var line = $"  {status.StateLabel,-12} {status.CurrentSeconds,6:0.0} s / {seconds} s · {NvrStorage.FormatBytes(status.CurrentBytes)}";
-            Console.Write("\r" + line.PadRight(Math.Min(Console.WindowWidth - 1, 90)));
+            int width;
+            try
+            {
+                width = Console.WindowWidth;
+            }
+            catch
+            {
+                width = 80;
+            }
+
+            Console.Write("\r" + line.PadRight(Math.Clamp(width - 1, 0, 90)));
         };
 
+        var started = DateTimeOffset.Now.AddSeconds(-1);
         var ok = await recorder.RecordNowAsync(TimeSpan.FromSeconds(seconds)).ConfigureAwait(false);
 
         if (interactive)
@@ -107,7 +118,10 @@ internal static class MediaCommands
             throw new CliException("Could not start recording (is another one already running?).");
         }
 
-        var clip = storage.ListClips(device.Id).OrderByDescending(c => c.StartedAt).FirstOrDefault();
+        var clip = storage.ListClips(device.Id)
+            .Where(c => c.StartedAt >= started && c.Complete)
+            .OrderByDescending(c => c.StartedAt)
+            .FirstOrDefault();
         if (clip is null)
         {
             throw new CliException("The recording did not produce any file. Check the camera connection.");

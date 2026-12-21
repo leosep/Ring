@@ -211,9 +211,17 @@ public sealed partial class NvrViewModel : ObservableObject, IAsyncDisposable
         {
             AppLog.Error("Change the NVR mode", ex);
             ErrorMessage = "Could not change the mode: " + ex.Message;
+
+            // Show the mode that is really in effect.
+            var actual = Modes.FirstOrDefault(m => m.Mode == _service.Options.Mode);
+            if (actual is not null && actual != SelectedMode)
+            {
+                SelectedMode = actual;
+            }
         }
         finally
         {
+            IsRunning = _service.IsRunning;
             IsBusy = false;
         }
     }

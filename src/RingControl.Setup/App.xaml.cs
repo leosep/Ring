@@ -149,7 +149,8 @@ public sealed class SetupArgs
 
     public InstallOptions ToOptions() => new()
     {
-        InstallDir = string.IsNullOrWhiteSpace(Directory) ? InstallOptions.DefaultDir : Directory!,
+        // An unattended upgrade or uninstall must target the folder the app is installed in.
+        InstallDir = !string.IsNullOrWhiteSpace(Directory) ? Directory! : Installer.InstalledDir ?? InstallOptions.DefaultDir,
         DesktopShortcut = DesktopShortcut,
         StartMenuShortcut = StartMenuShortcut,
         AutostartNvr = AutostartNvr,

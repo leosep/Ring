@@ -70,21 +70,45 @@ internal sealed class CliArgs
     public string? GetOrEnv(string name, string environmentVariable)
         => Get(name) ?? Environment.GetEnvironmentVariable(environmentVariable);
 
+    // A mistyped value is an error, never "not given": silently ignoring --seconds abc or
+    // --max-gb 1,5 would run with defaults the user did not ask for.
+
     public int? GetInt(string name)
     {
         var value = Get(name);
-        return int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) ? parsed : null;
+        if (!Has(name))
+        {
+            return null;
+        }
+
+        return int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+            ? parsed
+            : throw new CliException($"--{name} needs a whole number (got '{value}').");
     }
 
     public long? GetLong(string name)
     {
         var value = Get(name);
-        return long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) ? parsed : null;
+        if (!Has(name))
+        {
+            return null;
+        }
+
+        return long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+            ? parsed
+            : throw new CliException($"--{name} needs a whole number (got '{value}').");
     }
 
     public double? GetDouble(string name)
     {
         var value = Get(name);
-        return double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) ? parsed : null;
+        if (!Has(name))
+        {
+            return null;
+        }
+
+        return double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) && double.IsFinite(parsed)
+            ? parsed
+            : throw new CliException($"--{name} needs a number, with a dot for decimals (got '{value}').");
     }
 }

@@ -12,6 +12,8 @@ WorkingDirectory=@PREFIX@
 Environment=HOME=@HOME@
 Environment=DOTNET_CLI_TELEMETRY_OPTOUT=1
 Environment=DOTNET_NOLOGO=1
+# The home folder is read-only for the service: extract bundled native libraries to /tmp.
+Environment=DOTNET_BUNDLE_EXTRACT_BASE_DIR=/tmp/ringcontrol-dotnet
 ExecStart=@PREFIX@/ringcontrol nvr run@ROOT_ARG@
 Restart=always
 RestartSec=20
@@ -22,7 +24,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=@CONFIG_DIR@ @RECORDINGS@
+ReadWritePaths="@CONFIG_DIR@" "@RECORDINGS@" -"@STATE_DIR@"
 ProtectKernelTunables=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true

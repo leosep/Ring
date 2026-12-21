@@ -21,6 +21,7 @@ public sealed class NvrService : IAsyncDisposable
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     private NvrEngine? _engine;
+    private CancellationTokenSource? _syncCts;
 
     public NvrService(RingSession session, AppSettings settings, Action<string> report)
     {
@@ -101,6 +102,8 @@ public sealed class NvrService : IAsyncDisposable
             }
 
             _engine = engine;
+            _syncCts = new CancellationTokenSource();
+            _ = SyncLoopAsync(engine, _syncCts.Token);
             Log($"NVR active ({ModeLabel(Options.Mode)} mode).");
         }
         finally
@@ -117,6 +120,9 @@ public sealed class NvrService : IAsyncDisposable
         {
             var engine = _engine;
             _engine = null;
+
+            _syncCts?.Cancel();
+            _syncCts = null;
 
             if (engine is null)
             {
@@ -152,6 +158,7 @@ public sealed class NvrService : IAsyncDisposable
         }
 
         var wasRunning = IsRunning;
+        var previous = Options.Mode;
         Options.Mode = mode;
         SaveOptions();
 
@@ -161,7 +168,53 @@ public sealed class NvrService : IAsyncDisposable
         }
 
         await StopAsync().ConfigureAwait(false);
-        await StartAsync(devices, ct).ConfigureAwait(false);
+
+        try
+        {
+            await StartAsync(devices, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Do not leave the cameras unrecorded: go back to the mode that was working.
+            Options.Mode = previous;
+            SaveOptions();
+
+            try
+            {
+                await StartAsync(devices, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("Restart the NVR", ex);
+            }
+
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Cameras come back online and recorders can give up after an error: re-read the device
+    /// list now and then so the NVR heals itself, like the Linux daemon does.
+    /// </summary>
+    private async Task SyncLoopAsync(NvrEngine engine, CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromMinutes(5), ct).ConfigureAwait(false);
+                var devices = await _session.RequireApi().GetDevicesAsync(ct).ConfigureAwait(false);
+                await engine.SyncDevicesAsync(devices, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                AppLog.Write("NVR device refresh failed: " + ex.Message);
+            }
+        }
     }
 
     public IReadOnlyList<DeviceRecorderStatus> GetDeviceStatuses()
@@ -174,7 +227,7 @@ public sealed class NvrService : IAsyncDisposable
 
     public IReadOnlyList<NvrClip> ListClips(long? deviceId = null) => Storage.ListClips(deviceId);
 
-    public int EnforceRetention() => _engine?.EnforceRetention() ?? 0;
+    public int EnforceRetention() => _engine?.EnforceRetention() ?? Storage.EnforceRetention(Options);
 
     public bool DeleteClip(NvrClip clip) => Storage.Delete(clip);
 

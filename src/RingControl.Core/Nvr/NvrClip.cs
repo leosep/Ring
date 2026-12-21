@@ -44,7 +44,7 @@ public sealed class NvrClip
         RecordingTrigger.Motion => "Motion",
         RecordingTrigger.OnDemand => "Live view",
         RecordingTrigger.Manual => "Manual",
-        _ => "Continuo",
+        _ => "Continuous",
     };
 
     [JsonIgnore]
@@ -62,13 +62,7 @@ public sealed class NvrClip
     {
         try
         {
-            var directory = Path.GetDirectoryName(SidecarPath);
-            if (!string.IsNullOrEmpty(directory))
-            {
-                Directory.CreateDirectory(directory);
-            }
-
-            File.WriteAllText(SidecarPath, JsonSerializer.Serialize(this, Options));
+            RingControl.Core.Platform.AtomicFile.WriteAllText(SidecarPath, JsonSerializer.Serialize(this, Options));
         }
         catch
         {

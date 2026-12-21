@@ -10,7 +10,15 @@ namespace RingControl.App;
 
 public partial class App : Application
 {
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(90) };
+    // Pooled connections are recycled so a long-running app follows DNS changes at Ring.
+    private readonly HttpClient _http = new(new SocketsHttpHandler
+    {
+        PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+        ConnectTimeout = TimeSpan.FromSeconds(20),
+    })
+    {
+        Timeout = TimeSpan.FromSeconds(90),
+    };
     private readonly TokenStore _tokenStore = new();
 
     private Mutex? _instanceMutex;
@@ -62,21 +70,50 @@ public partial class App : Application
             AppLog.Write("LibVLC is not available: " + _vlc.InitError);
         }
 
-        _session = CreateSession();
-
         try
         {
             var stored = _tokenStore.Load();
-            if (stored is not null)
+
+            // Ring ties the refresh token to the device id it was issued for.
+            if (stored is not null && !string.IsNullOrWhiteSpace(stored.HardwareId) &&
+                stored.HardwareId != _settings.HardwareId)
             {
-                if (await _session.TryRestoreAsync(stored.RefreshToken))
+                _settings.HardwareId = stored.HardwareId;
+                _settings.Save();
+            }
+
+            _session = CreateSession();
+
+            while (stored is not null)
+            {
+                var result = await _session.TryRestoreAsync(stored.RefreshToken);
+                if (result == RestoreResult.Restored)
                 {
                     AppLog.Write("Session restored from the saved token.");
                     OpenMainWindow();
                     return;
                 }
 
-                _tokenStore.Clear();
+                if (result == RestoreResult.Rejected)
+                {
+                    _tokenStore.Clear();
+                    break;
+                }
+
+                // Offline or Ring is down: keep the saved session and let the user retry.
+                var answer = MessageBox.Show(
+                    "Could not reach Ring. Check your Internet connection.\n\nTry again?",
+                    "Ring Control",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning);
+
+                if (answer != MessageBoxResult.Yes)
+                {
+                    Shutdown();
+                    return;
+                }
+
+                stored = _tokenStore.Load();
             }
 
             ShowLogin();
@@ -95,7 +132,10 @@ public partial class App : Application
 
     private RingSession CreateSession()
     {
-        var session = new RingSession(_http, _settings.HardwareId);
+        var session = new RingSession(_http, _settings.HardwareId)
+        {
+            StoredTokenProvider = () => _tokenStore.Load()?.RefreshToken,
+        };
         session.TokensUpdated += OnTokensUpdated;
         return session;
     }

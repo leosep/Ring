@@ -122,9 +122,11 @@ public static class Installer
             progress.Report(new SetupProgress("Installing files…", 70));
             ct.ThrowIfCancellationRequested();
 
-            if (Directory.Exists(installDir))
+            if (Directory.Exists(installDir) && !LooksLikeInstallation(installDir))
             {
-                TryDeleteDirectory(installDir, 2);
+                // Never wipe a folder with someone else's files because it was picked by mistake.
+                throw new InvalidOperationException(
+                    $"\"{installDir}\" already contains other files. Choose an empty folder or a RingControl folder.");
             }
 
             var parent = Path.GetDirectoryName(installDir);
@@ -133,18 +135,7 @@ public static class Installer
                 Directory.CreateDirectory(parent);
             }
 
-            if (Directory.Exists(installDir))
-            {
-                // The running setup may live inside the install folder (reinstall or
-                // upgrade), so Windows cannot delete that folder. Merge the new files
-                // over the existing ones instead of failing the installation.
-                CopyDirectory(staging, installDir);
-                TryDeleteDirectory(staging, 0);
-            }
-            else
-            {
-                Directory.Move(staging, installDir);
-            }
+            ReplaceDirectory(staging, installDir);
         }
         catch (UnauthorizedAccessException ex)
         {
@@ -158,8 +149,8 @@ public static class Installer
             throw;
         }
 
-        ct.ThrowIfCancellationRequested();
-
+        // The files are in place now: finish the remaining steps even if Cancel was pressed,
+        // or the app would be installed without registry entries or an uninstaller.
         progress.Report(new SetupProgress("Preparing the uninstaller…", 76));
         CopySelfInto(installDir);
 
@@ -224,7 +215,11 @@ public static class Installer
                                        installDir.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar,
                                        StringComparison.OrdinalIgnoreCase);
 
-        if (selfInsideInstallDir)
+        if (!Directory.Exists(installDir) || !LooksLikeInstallation(installDir))
+        {
+            // Only a folder that is clearly RingControl's is removed.
+        }
+        else if (selfInsideInstallDir)
         {
             // The running executable lives inside the folder: let cmd remove everything after exit.
             ScheduleDirectoryRemoval(installDir);
@@ -487,9 +482,77 @@ public static class Installer
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RingControl"), 2);
     }
 
+    /// <summary>An empty folder, or one that holds a RingControl installation.</summary>
+    private static bool LooksLikeInstallation(string directory)
+    {
+        try
+        {
+            return !Directory.EnumerateFileSystemEntries(directory).Any() ||
+                   File.Exists(GuiPath(directory)) ||
+                   File.Exists(Path.Combine(directory, "RingControlSetup.exe")) ||
+                   File.Exists(CliPath(directory));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Swaps the new files in. The old folder is kept aside until the new one is in place, so a
+    /// failure leaves the previous installation working instead of a half-deleted folder.
+    /// </summary>
+    private static void ReplaceDirectory(string staging, string installDir)
+    {
+        if (!Directory.Exists(installDir))
+        {
+            Directory.Move(staging, installDir);
+            return;
+        }
+
+        var backup = installDir.TrimEnd(Path.DirectorySeparatorChar) + ".old-" + Guid.NewGuid().ToString("N")[..8];
+
+        try
+        {
+            Directory.Move(installDir, backup);
+        }
+        catch (IOException)
+        {
+            // The running setup (or a file held open) lives inside the folder, so it cannot be
+            // moved. Merge the new files over the existing ones instead.
+            CopyDirectory(staging, installDir);
+            TryDeleteDirectory(staging, 0);
+            return;
+        }
+
+        try
+        {
+            Directory.Move(staging, installDir);
+        }
+        catch
+        {
+            try
+            {
+                Directory.Move(backup, installDir);
+            }
+            catch
+            {
+                // Leave the backup for the user; the error below explains what happened.
+            }
+
+            throw;
+        }
+
+        TryDeleteDirectory(backup, 2);
+    }
+
     private static void AddToPath(string directory)
     {
         var current = ReadUserPath();
+        if (current is null)
+        {
+            return;
+        }
         var parts = current.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
         if (parts.Any(p => string.Equals(p.TrimEnd(Path.DirectorySeparatorChar),
@@ -508,6 +571,10 @@ public static class Installer
     private static void RemoveFromPath(string directory)
     {
         var current = ReadUserPath();
+        if (current is null)
+        {
+            return;
+        }
         var parts = current.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var filtered = parts
             .Where(p => !string.Equals(p.TrimEnd(Path.DirectorySeparatorChar),
@@ -522,23 +589,36 @@ public static class Installer
         WriteUserPath(string.Join(';', filtered));
     }
 
-    private static string ReadUserPath()
+    /// <summary>
+    /// The user PATH as stored, with %VARIABLES% unexpanded (writing back an expanded copy
+    /// would freeze them). Null when it cannot be read: then PATH is left untouched, because
+    /// writing to it based on a failed read would wipe the user's entries.
+    /// </summary>
+    private static string? ReadUserPath()
     {
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(EnvironmentKey);
-            return key?.GetValue("Path") as string ?? string.Empty;
+            return key?.GetValue("Path", string.Empty, RegistryValueOptions.DoNotExpandEnvironmentNames) as string ?? string.Empty;
         }
         catch
         {
-            return string.Empty;
+            return null;
         }
     }
 
     private static void WriteUserPath(string value)
     {
-        using var key = Registry.CurrentUser.CreateSubKey(EnvironmentKey);
-        key.SetValue("Path", value, RegistryValueKind.ExpandString);
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(EnvironmentKey);
+            key.SetValue("Path", value, RegistryValueKind.ExpandString);
+        }
+        catch
+        {
+            // PATH is a convenience; the app works without it.
+            return;
+        }
 
         try
         {
@@ -592,6 +672,9 @@ public static class Installer
                 CreateNoWindow = true,
                 UseShellExecute = false,
                 WindowStyle = ProcessWindowStyle.Hidden,
+
+                // cmd cannot remove the folder it is running in.
+                WorkingDirectory = Path.GetTempPath(),
             };
 
             Process.Start(info);

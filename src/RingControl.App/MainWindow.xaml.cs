@@ -81,12 +81,21 @@ public partial class MainWindow : Window
         Close();
     }
 
+    private bool _closing;
+
     protected override void OnClosing(CancelEventArgs e)
     {
         if (!_allowClose)
         {
             e.Cancel = true;
-            _ = CloseAfterCleanupAsync();
+
+            // Closing again while the cleanup runs must not start a second one.
+            if (!_closing)
+            {
+                _closing = true;
+                _ = CloseAfterCleanupAsync();
+            }
+
             return;
         }
 

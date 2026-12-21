@@ -71,8 +71,11 @@ public sealed class RingLiveStream : IAsyncDisposable
     private string? _ticket;
     private bool _offerSent;
     private bool _remoteDescriptionSet;
-    private bool _activated;
-    private int _stopRequested;
+    private int _activated;
+    private volatile int _stopRequested;
+    private Task? _stopTask;
+    private string? _failureMessage;
+    private long _lastLossRecovery;
     private LiveStreamState _state = LiveStreamState.Idle;
     private int _firstVideoPacket;
     private int _forwardLogged;
@@ -80,15 +83,18 @@ public sealed class RingLiveStream : IAsyncDisposable
     private long _packetCount;
     private long _byteCount;
     private uint _remoteSsrc;
-    private Task? _receiveTask;
-    private Task? _pingTask;
-    private Task? _pliTask;
+    private readonly RtpReorderBuffer _reorder;
 
     public RingLiveStream(RingApiClient api, RingDevice device, Action<string>? log = null)
     {
         _api = api;
         _device = device;
         _log = log;
+        _reorder = new RtpReorderBuffer(DeliverPayload, OnPacketsLost);
+
+        // The answer may fail after StartAsync stopped waiting for it; observe the exception.
+        _ = _answerTcs.Task.ContinueWith(t => _ = t.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
     public event EventHandler<LiveStreamStatusEventArgs>? StatusChanged;
@@ -97,6 +103,9 @@ public sealed class RingLiveStream : IAsyncDisposable
 
     /// <summary>Raised on the network thread with each decrypted H264 RTP payload and its RTP timestamp.</summary>
     public event Action<byte[], uint>? VideoPayload;
+
+    /// <summary>Raised when packets were lost, before the next <see cref="VideoPayload"/>.</summary>
+    public event Action? PacketsLost;
 
     public LiveStreamState State
     {
@@ -128,9 +137,9 @@ public sealed class RingLiveStream : IAsyncDisposable
 
     public async Task StartAsync(CancellationToken cancellationToken = default)
     {
-        if (_ws is not null)
+        if (_startedAt is not null || _stopRequested != 0)
         {
-            throw new InvalidOperationException("The live session is already started.");
+            throw new InvalidOperationException("A live session can only be started once.");
         }
 
         _cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -144,9 +153,10 @@ public sealed class RingLiveStream : IAsyncDisposable
             Log("Signalling ticket obtained.");
 
             SetState(LiveStreamState.Connecting, "Connecting to Ring…");
-            _ws = new ClientWebSocket();
-            _ws.Options.SetRequestHeader("User-Agent", "android:com.ringapp");
-            _ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
+            var ws = new ClientWebSocket();
+            _ws = ws;
+            ws.Options.SetRequestHeader("User-Agent", "android:com.ringapp");
+            ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
 
             var uri = new Uri(
                 "wss://api.prod.signalling.ring.devices.a2z.com:443/ws" +
@@ -154,15 +164,27 @@ public sealed class RingLiveStream : IAsyncDisposable
                 $"&client_id=ring_site-{Guid.NewGuid()}" +
                 $"&token={Uri.EscapeDataString(_ticket)}");
 
-            await _ws.ConnectAsync(uri, ct).ConfigureAwait(false);
+            using (var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                connectTimeout.CancelAfter(TimeSpan.FromSeconds(20));
+                try
+                {
+                    await ws.ConnectAsync(uri, connectTimeout.Token).ConfigureAwait(false);
+                }
+                catch (Exception) when (connectTimeout.IsCancellationRequested && !ct.IsCancellationRequested)
+                {
+                    throw new TimeoutException("Ring's video service did not answer in time.");
+                }
+            }
             Log("Signalling WebSocket connected.");
-            _receiveTask = Task.Run(() => ReceiveLoopAsync(ct), CancellationToken.None);
+            _ = Task.Run(() => ReceiveLoopAsync(ws, ct), CancellationToken.None);
 
             SetState(LiveStreamState.Negotiating, "Negotiating the video…");
-            CreatePeerConnection();
+            ct.ThrowIfCancellationRequested();
+            var pc = CreatePeerConnection();
 
-            var offer = _pc!.createOffer();
-            await _pc.setLocalDescription(offer).ConfigureAwait(false);
+            var offer = pc.createOffer();
+            await pc.setLocalDescription(offer).ConfigureAwait(false);
 
             await SendJsonAsync(new JsonObject
             {
@@ -180,19 +202,22 @@ public sealed class RingLiveStream : IAsyncDisposable
                 },
             }, ct).ConfigureAwait(false);
 
-            _offerSent = true;
-            await FlushLocalIceAsync(ct).ConfigureAwait(false);
+            await FlushLocalIceAsync().ConfigureAwait(false);
 
             var answer = await WithTimeoutAsync(_answerTcs.Task, TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
             Log("SDP answer received.");
 
-            _pc.setRemoteDescription(new RTCSessionDescriptionInit
+            ct.ThrowIfCancellationRequested();
+            var result = pc.setRemoteDescription(new RTCSessionDescriptionInit
             {
                 type = RTCSdpType.answer,
                 sdp = answer,
             });
 
-            _remoteDescriptionSet = true;
+            if (result != SetDescriptionResultEnum.OK)
+            {
+                throw new InvalidOperationException($"Ring's video answer was not accepted ({result}).");
+            }
             ApplyPendingRemoteIce();
 
             LocalVideoPort = LiveSdp.ReserveUdpPort();
@@ -209,14 +234,43 @@ public sealed class RingLiveStream : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            Log("Error starting the video: " + ex.Message);
-            SetState(LiveStreamState.Failed, DescribeError(ex));
+            // Read before stopping: the session may have failed on another thread (ICE, or Ring
+            // closing it), which cancels this method with a meaningless "operation canceled".
+            var failure = _failureMessage;
+            var cancelled = ex is OperationCanceledException || _stopRequested != 0;
+
+            if (!cancelled)
+            {
+                Log("Error starting the video: " + ex.Message);
+                SetState(LiveStreamState.Failed, DescribeError(ex));
+                failure = _failureMessage;
+            }
+
             await StopAsync().ConfigureAwait(false);
+
+            // StopAsync may have run before the last resources were created.
+            await ReleaseResourcesAsync().ConfigureAwait(false);
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException("The live session was cancelled.", ex, cancellationToken);
+            }
+
+            if (cancelled && failure is not null)
+            {
+                throw new InvalidOperationException(failure, ex);
+            }
+
+            if (cancelled)
+            {
+                throw new OperationCanceledException("The live session was stopped.", ex);
+            }
+
             throw;
         }
     }
 
-    private void CreatePeerConnection()
+    private RTCPeerConnection CreatePeerConnection()
     {
         var config = new RTCConfiguration
         {
@@ -224,7 +278,8 @@ public sealed class RingLiveStream : IAsyncDisposable
             X_UseRtpFeedbackProfile = true,
         };
 
-        _pc = new RTCPeerConnection(config);
+        var pc = new RTCPeerConnection(config);
+        _pc = pc;
 
         var h264 = new SDPAudioVideoMediaFormat(
             SDPMediaTypesEnum.video,
@@ -240,29 +295,28 @@ public sealed class RingLiveStream : IAsyncDisposable
             new List<SDPAudioVideoMediaFormat> { h264 },
             MediaStreamStatusEnum.RecvOnly);
 
-        _pc.addTrack(videoTrack);
+        pc.addTrack(videoTrack);
 
-        _pc.onicecandidate += candidate =>
+        pc.onicecandidate += candidate =>
         {
             if (candidate is null)
             {
                 return;
             }
 
-            if (!_offerSent)
+            lock (_stateLock)
             {
-                lock (_stateLock)
+                if (!_offerSent)
                 {
                     _pendingLocalIce.Add(candidate);
+                    return;
                 }
-
-                return;
             }
 
             _ = SendIceAsync(candidate);
         };
 
-        _pc.onconnectionstatechange += state =>
+        pc.onconnectionstatechange += state =>
         {
             Log("WebRTC state: " + state);
             if (state == RTCPeerConnectionState.connected)
@@ -282,9 +336,10 @@ public sealed class RingLiveStream : IAsyncDisposable
             }
         };
 
-        _pc.OnRtpPacketReceived += OnRtpPacketReceived;
+        pc.OnRtpPacketReceived += OnRtpPacketReceived;
 
         _udp = new UdpClient(AddressFamily.InterNetwork);
+        return pc;
     }
 
     private async Task SendIceAsync(RTCIceCandidate candidate)
@@ -310,11 +365,12 @@ public sealed class RingLiveStream : IAsyncDisposable
         }
     }
 
-    private async Task FlushLocalIceAsync(CancellationToken ct)
+    private async Task FlushLocalIceAsync()
     {
         List<RTCIceCandidate> pending;
         lock (_stateLock)
         {
+            _offerSent = true;
             pending = _pendingLocalIce.ToList();
             _pendingLocalIce.Clear();
         }
@@ -349,16 +405,10 @@ public sealed class RingLiveStream : IAsyncDisposable
             FirstVideoPacket?.Invoke(this, EventArgs.Empty);
         }
 
-        try
-        {
-            VideoPayload?.Invoke(packet.Payload, packet.Header.Timestamp);
-        }
-        catch (Exception ex)
-        {
-            Log("Error processing an H264 packet: " + ex.Message);
-        }
+        _reorder.Push(packet.Header.SyncSource, packet.Header.SequenceNumber, packet.Header.Timestamp, packet.Payload);
 
-        if (!ForwardEnabled || LocalVideoPort <= 0 || _udp is null)
+        var udp = _udp;
+        if (!ForwardEnabled || LocalVideoPort <= 0 || udp is null)
         {
             return;
         }
@@ -366,7 +416,7 @@ public sealed class RingLiveStream : IAsyncDisposable
         try
         {
             var bytes = packet.GetBytes();
-            _udp.Send(bytes, bytes.Length, new IPEndPoint(IPAddress.Loopback, LocalVideoPort));
+            udp.Send(bytes, bytes.Length, new IPEndPoint(IPAddress.Loopback, LocalVideoPort));
 
             if (Interlocked.Exchange(ref _forwardLogged, 1) == 0)
             {
@@ -382,18 +432,50 @@ public sealed class RingLiveStream : IAsyncDisposable
         }
     }
 
-    private async Task ReceiveLoopAsync(CancellationToken ct)
+    private void DeliverPayload(byte[] payload, uint timestamp)
+    {
+        try
+        {
+            VideoPayload?.Invoke(payload, timestamp);
+        }
+        catch (Exception ex)
+        {
+            Log("Error processing an H264 packet: " + ex.Message);
+        }
+    }
+
+    private void OnPacketsLost()
+    {
+        try
+        {
+            PacketsLost?.Invoke();
+        }
+        catch (Exception ex)
+        {
+            Log("Error handling packet loss: " + ex.Message);
+        }
+
+        // Ask for a clean picture, but do not flood a camera that has a bad connection.
+        var now = Environment.TickCount64;
+        if (now - Interlocked.Read(ref _lastLossRecovery) >= 1000)
+        {
+            Interlocked.Exchange(ref _lastLossRecovery, now);
+            RequestKeyFrame();
+        }
+    }
+
+    private async Task ReceiveLoopAsync(ClientWebSocket ws, CancellationToken ct)
     {
         var buffer = new byte[64 * 1024];
         try
         {
-            while (!ct.IsCancellationRequested && _ws?.State == WebSocketState.Open)
+            while (!ct.IsCancellationRequested && ws.State == WebSocketState.Open)
             {
                 using var message = new MemoryStream();
                 WebSocketReceiveResult result;
                 do
                 {
-                    result = await _ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct).ConfigureAwait(false);
+                    result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct).ConfigureAwait(false);
                     if (result.MessageType == WebSocketMessageType.Close)
                     {
                         break;
@@ -433,8 +515,12 @@ public sealed class RingLiveStream : IAsyncDisposable
         {
             if (_stopRequested == 0 && State is not (LiveStreamState.Failed or LiveStreamState.Stopped))
             {
-                SetState(LiveStreamState.Stopped, "Video stopped");
+                SetState(LiveStreamState.Stopped, "Ring ended the video session.");
             }
+
+            // Do not keep StartAsync waiting 30 seconds for an answer that can no longer arrive.
+            _answerTcs.TrySetException(new InvalidOperationException(
+                _failureMessage ?? "Ring closed the connection before the video started."));
         }
     }
 
@@ -450,8 +536,8 @@ public sealed class RingLiveStream : IAsyncDisposable
             return;
         }
 
-        var method = root?["method"]?.GetValue<string>();
-        var body = root?["body"] as JsonObject;
+        var method = root.Str("method");
+        var body = root.Node("body") as JsonObject;
         if (method is null || body is null)
         {
             return;
@@ -501,17 +587,16 @@ public sealed class RingLiveStream : IAsyncDisposable
                 var mline = (int)(body.Long("mlineindex") ?? 0);
                 if (!string.IsNullOrWhiteSpace(ice))
                 {
-                    if (_remoteDescriptionSet)
+                    lock (_stateLock)
                     {
-                        AddRemoteIce(ice, mline);
-                    }
-                    else
-                    {
-                        lock (_stateLock)
+                        if (!_remoteDescriptionSet)
                         {
                             _pendingRemoteIce.Add((ice, mline));
+                            return;
                         }
                     }
+
+                    AddRemoteIce(ice, mline);
                 }
 
                 return;
@@ -579,6 +664,7 @@ public sealed class RingLiveStream : IAsyncDisposable
         List<(string Candidate, int MLine)> pending;
         lock (_stateLock)
         {
+            _remoteDescriptionSet = true;
             pending = _pendingRemoteIce.ToList();
             _pendingRemoteIce.Clear();
         }
@@ -591,12 +677,11 @@ public sealed class RingLiveStream : IAsyncDisposable
 
     private async Task TryActivateAsync(CancellationToken ct)
     {
-        if (_activated || !_remoteDescriptionSet || string.IsNullOrWhiteSpace(_sessionId))
+        if (!_remoteDescriptionSet || string.IsNullOrWhiteSpace(_sessionId) ||
+            Interlocked.Exchange(ref _activated, 1) != 0)
         {
             return;
         }
-
-        _activated = true;
         Log("Activating the video session.");
         await SendSessionMessageAsync("activate_session", null, ct).ConfigureAwait(false);
         await SendSessionMessageAsync("stream_options", new JsonObject
@@ -660,7 +745,7 @@ public sealed class RingLiveStream : IAsyncDisposable
 
     private void StartLoops(CancellationToken ct)
     {
-        _pingTask = Task.Run(async () =>
+        _ = Task.Run(async () =>
         {
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
             try
@@ -679,7 +764,7 @@ public sealed class RingLiveStream : IAsyncDisposable
             }
         }, CancellationToken.None);
 
-        _pliTask = Task.Run(async () =>
+        _ = Task.Run(async () =>
         {
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(4));
             try
@@ -699,17 +784,19 @@ public sealed class RingLiveStream : IAsyncDisposable
         }, CancellationToken.None);
     }
 
-    private void RequestKeyFrame()
+    /// <summary>Asks the camera for a keyframe, for example because a recording is starting.</summary>
+    public void RequestKeyFrame()
     {
+        var pc = _pc;
         var ssrc = _remoteSsrc;
-        if (ssrc == 0 || _pc is null)
+        if (ssrc == 0 || pc is null)
         {
             return;
         }
 
         try
         {
-            _pc.SendRtcpFeedback(SDPMediaTypesEnum.video, new RTCPFeedback(0, ssrc, PSFBFeedbackTypesEnum.PLI));
+            pc.SendRtcpFeedback(SDPMediaTypesEnum.video, new RTCPFeedback(0, ssrc, PSFBFeedbackTypesEnum.PLI));
         }
         catch
         {
@@ -717,106 +804,102 @@ public sealed class RingLiveStream : IAsyncDisposable
         }
     }
 
-    public async Task StopAsync()
+    /// <summary>
+    /// Stops the session. Every caller gets the same task, so awaiting it guarantees that the
+    /// session is really closed (Ring rejects a second one for the same camera).
+    /// </summary>
+    public Task StopAsync()
     {
-        if (Interlocked.Exchange(ref _stopRequested, 1) != 0)
+        lock (_stateLock)
         {
-            return;
+            _stopRequested = 1;
+            return _stopTask ??= Task.Run(StopCoreAsync);
         }
+    }
 
+    private async Task StopCoreAsync()
+    {
         Log("Stopping the video session.");
 
         try
         {
-            try
+            // Bounded: on a dead network this send could otherwise block forever.
+            using var closeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await SendSessionMessageAsync("close", new JsonObject
             {
-                var ct = _cts?.Token ?? CancellationToken.None;
-                if (!ct.IsCancellationRequested && _ws?.State == WebSocketState.Open)
-                {
-                    await SendSessionMessageAsync("close", new JsonObject
-                    {
-                        ["reason"] = new JsonObject { ["code"] = 0, ["text"] = string.Empty },
-                    }, ct).ConfigureAwait(false);
-                }
-            }
-            catch
-            {
-                // Best effort.
-            }
-
-            try
-            {
-                _cts?.Cancel();
-            }
-            catch
-            {
-            }
-
-            try
-            {
-                if (_ws?.State == WebSocketState.Open)
-                {
-                    using var closeCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                    await _ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", closeCts.Token).ConfigureAwait(false);
-                }
-            }
-            catch
-            {
-            }
-
-            try
-            {
-                _ws?.Dispose();
-            }
-            catch
-            {
-            }
-
-            _ws = null;
-
-            try
-            {
-                _pc?.close();
-            }
-            catch
-            {
-            }
-
-            _pc = null;
-
-            try
-            {
-                _udp?.Dispose();
-            }
-            catch
-            {
-            }
-
-            _udp = null;
-
-            if (SdpFilePath is not null)
-            {
-                try
-                {
-                    File.Delete(SdpFilePath);
-                }
-                catch
-                {
-                }
-
-                SdpFilePath = null;
-            }
-
-            if (State is not LiveStreamState.Failed)
-            {
-                SetState(LiveStreamState.Stopped, "Video stopped");
-            }
+                ["reason"] = new JsonObject { ["code"] = 0, ["text"] = string.Empty },
+            }, closeTimeout.Token).ConfigureAwait(false);
         }
-        finally
+        catch
         {
-            _sendLock.Dispose();
-            _cts?.Dispose();
-            _cts = null;
+            // Best effort.
+        }
+
+        try
+        {
+            // Not disposed: background loops may still be reading the token.
+            _cts?.Cancel();
+        }
+        catch
+        {
+            // Ignore.
+        }
+
+        await ReleaseResourcesAsync().ConfigureAwait(false);
+        SetState(LiveStreamState.Stopped, "Video stopped");
+    }
+
+    private async Task ReleaseResourcesAsync()
+    {
+        var ws = Interlocked.Exchange(ref _ws, null);
+        if (ws is not null)
+        {
+            try
+            {
+                if (ws.State == WebSocketState.Open)
+                {
+                    using var closeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                    await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "bye", closeTimeout.Token).ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+                // Ignore.
+            }
+
+            ws.Dispose();
+        }
+
+        try
+        {
+            Interlocked.Exchange(ref _pc, null)?.close();
+        }
+        catch
+        {
+            // Ignore.
+        }
+
+        try
+        {
+            Interlocked.Exchange(ref _udp, null)?.Dispose();
+        }
+        catch
+        {
+            // Ignore.
+        }
+
+        var sdp = SdpFilePath;
+        SdpFilePath = null;
+        if (sdp is not null)
+        {
+            try
+            {
+                File.Delete(sdp);
+            }
+            catch
+            {
+                // It lives in the temporary folder.
+            }
         }
     }
 
@@ -824,12 +907,23 @@ public sealed class RingLiveStream : IAsyncDisposable
     {
         lock (_stateLock)
         {
-            if (_state == state && state is LiveStreamState.Streaming or LiveStreamState.WaitingForVideo)
+            if (_state is LiveStreamState.Failed or LiveStreamState.Stopped)
             {
+                // Final states: a late callback must not hide why the session ended.
+                return;
+            }
+
+            if (_state == LiveStreamState.Streaming && state is (LiveStreamState.Streaming or LiveStreamState.WaitingForVideo))
+            {
+                // Video can start before StartAsync returns; never go back to "waiting".
                 return;
             }
 
             _state = state;
+            if (state == LiveStreamState.Failed)
+            {
+                _failureMessage = message;
+            }
         }
 
         StatusChanged?.Invoke(this, new LiveStreamStatusEventArgs(state, message));
@@ -839,14 +933,14 @@ public sealed class RingLiveStream : IAsyncDisposable
 
     private static async Task<T> WithTimeoutAsync<T>(Task<T> task, TimeSpan timeout, CancellationToken ct)
     {
-        var delay = Task.Delay(timeout, ct);
-        var completed = await Task.WhenAny(task, delay).ConfigureAwait(false);
-        if (completed == task)
+        try
         {
-            return await task.ConfigureAwait(false);
+            return await task.WaitAsync(timeout, ct).ConfigureAwait(false);
         }
-
-        throw new TimeoutException("Ring did not answer the video request in time.");
+        catch (TimeoutException)
+        {
+            throw new TimeoutException("Ring did not answer the video request in time.");
+        }
     }
 
     private static string DescribeError(Exception ex) => ex switch

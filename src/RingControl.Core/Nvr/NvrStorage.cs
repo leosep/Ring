@@ -73,10 +73,10 @@ public sealed class NvrStorage
                 continue;
             }
 
-            IEnumerable<string> files;
+            string[] files;
             try
             {
-                files = Directory.EnumerateFiles(folder, "*.mp4");
+                files = Directory.GetFiles(folder, "*.mp4");
             }
             catch
             {
@@ -85,16 +85,30 @@ public sealed class NvrStorage
 
             foreach (var file in files)
             {
-                var clip = NvrClip.Load(Path.ChangeExtension(file, ".json"));
+                var clip = NvrClip.Load(Path.ChangeExtension(file, ".json")) ?? BuildFromFile(file, folder);
                 if (clip is null)
                 {
-                    clip = BuildFromFile(file, deviceId);
+                    continue;
                 }
 
-                if (clip is not null && File.Exists(clip.FilePath))
+                // The sidecar stores the path at recording time. The folder may have been
+                // moved or renamed since: the file that is really here is the one that counts
+                // (and the only one retention may delete).
+                clip.FilePath = file;
+
+                if (!clip.Complete || clip.Bytes <= 0)
                 {
-                    clips.Add(clip);
+                    try
+                    {
+                        clip.Bytes = new FileInfo(file).Length;
+                    }
+                    catch
+                    {
+                        // Ignore.
+                    }
                 }
+
+                clips.Add(clip);
             }
         }
 
@@ -103,18 +117,24 @@ public sealed class NvrStorage
             .ToList();
     }
 
-    private static NvrClip? BuildFromFile(string file, long? deviceId)
+    private static NvrClip? BuildFromFile(string file, string folder)
     {
         try
         {
             var info = new FileInfo(file);
             var name = Path.GetFileNameWithoutExtension(file);
-            var trigger = RecordingTrigger.Continuous;
+            var parts = name.Split('_');
 
-            if (name.EndsWith("_ding", StringComparison.OrdinalIgnoreCase)) trigger = RecordingTrigger.Ding;
-            else if (name.EndsWith("_motion", StringComparison.OrdinalIgnoreCase)) trigger = RecordingTrigger.Motion;
-            else if (name.EndsWith("_ondemand", StringComparison.OrdinalIgnoreCase)) trigger = RecordingTrigger.OnDemand;
-            else if (name.EndsWith("_manual", StringComparison.OrdinalIgnoreCase)) trigger = RecordingTrigger.Manual;
+            // <date>_<time>_<trigger>[_<n>]
+            var trigger = parts.Length >= 3 && Enum.TryParse<RecordingTrigger>(parts[2], ignoreCase: true, out var parsedTrigger)
+                ? parsedTrigger
+                : RecordingTrigger.Continuous;
+
+            var folderName = Path.GetFileName(folder);
+            var separator = folderName.LastIndexOf('_');
+            var deviceId = separator > 0 && long.TryParse(folderName[(separator + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out var id)
+                ? id
+                : 0;
 
             var stampText = name.Length >= 19 ? name[..19] : string.Empty;
             var started = DateTimeOffset.TryParseExact(stampText, "yyyy-MM-dd_HH-mm-ss", CultureInfo.InvariantCulture,
@@ -125,8 +145,8 @@ public sealed class NvrStorage
             return new NvrClip
             {
                 FilePath = file,
-                DeviceId = deviceId ?? 0,
-                DeviceName = Path.GetFileName(Path.GetDirectoryName(file)) ?? "Camera",
+                DeviceId = deviceId,
+                DeviceName = separator > 0 ? folderName[..separator] : folderName,
                 StartedAt = started,
                 EndedAt = started.AddSeconds(0),
                 Bytes = info.Length,
@@ -199,12 +219,12 @@ public sealed class NvrStorage
             ? DateTimeOffset.Now.AddDays(-options.RetentionDays)
             : DateTimeOffset.MinValue;
 
+        // Another process (the CLI daemon next to the desktop app) may be writing a file that
+        // is not in activeFiles. An unfinished clip that is still growing is left alone.
+        clips.RemoveAll(clip => activeFiles?.Contains(clip.FilePath) == true || IsBeingWritten(clip));
+
         foreach (var clip in clips.ToList())
         {
-            if (activeFiles is not null && activeFiles.Contains(clip.FilePath))
-            {
-                continue;
-            }
 
             if (clip.StartedAt < cutoff)
             {
@@ -239,11 +259,6 @@ public sealed class NvrStorage
                     break;
                 }
 
-                if (activeFiles is not null && activeFiles.Contains(clip.FilePath))
-                {
-                    continue;
-                }
-
                 long size = 0;
                 try
                 {
@@ -265,8 +280,31 @@ public sealed class NvrStorage
         return removed;
     }
 
+    private static bool IsBeingWritten(NvrClip clip)
+    {
+        if (clip.Complete)
+        {
+            return false;
+        }
+
+        try
+        {
+            return DateTime.UtcNow - File.GetLastWriteTimeUtc(clip.FilePath) < TimeSpan.FromMinutes(5);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public bool Delete(NvrClip clip)
     {
+        if (!clip.FilePath.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase))
+        {
+            // Never delete anything that is not a recording, whatever a sidecar says.
+            return false;
+        }
+
         try
         {
             if (File.Exists(clip.FilePath))

@@ -37,10 +37,33 @@ internal sealed class DaemonStatus
             return false;
         }
 
+        if (pid == Environment.ProcessId)
+        {
+            return false;
+        }
+
         try
         {
             using var process = Process.GetProcessById(pid);
-            return !process.HasExited;
+
+            // After a crash or a reboot the old pid can belong to any other program. Only a
+            // RingControl process counts, or the NVR would refuse to start forever.
+            return !process.HasExited && IsRingControl(process);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool IsRingControl(Process process)
+    {
+        try
+        {
+            var name = process.ProcessName;
+            using var current = Process.GetCurrentProcess();
+            return name.Contains("ringcontrol", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(name, current.ProcessName, StringComparison.OrdinalIgnoreCase);
         }
         catch
         {
@@ -52,13 +75,8 @@ internal sealed class DaemonStatus
     {
         try
         {
-            var directory = System.IO.Path.GetDirectoryName(path);
-            if (!string.IsNullOrWhiteSpace(directory))
-            {
-                Directory.CreateDirectory(directory);
-            }
-
-            File.WriteAllText(path, JsonSerializer.Serialize(this, Options));
+            // Atomic: "nvr status" and the desktop app read this file while it is rewritten.
+            RingControl.Core.Platform.AtomicFile.WriteAllText(path, JsonSerializer.Serialize(this, Options));
         }
         catch
         {

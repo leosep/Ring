@@ -21,13 +21,25 @@ public sealed class H264Mp4Writer : IDisposable
     private readonly int _fallbackWidth;
     private readonly int _fallbackHeight;
 
+    /// <summary>How long to wait for an IDR frame before recording whatever the camera sends.</summary>
+    private const uint KeyFrameWaitTicks = Timescale * 10;
+
+    /// <summary>Timestamp jumps above this are treated as a clock reset, not as a pause.</summary>
+    private const int MaxFrameGap = Timescale * 10;
+
     private readonly List<byte[]> _pendingNals = new();
     private readonly List<Sample> _bufferedSamples = new();
     private readonly List<Sample> _fragmentSamples = new();
 
     private byte[]? _sps;
     private byte[]? _pps;
+    private byte[]? _headerSps;
+    private byte[]? _headerPps;
+    private bool _inBandParameterSets;
     private bool _headerWritten;
+    private bool _accepting;
+    private bool _hasSkippedFrame;
+    private uint _firstSkippedTimestamp;
     private bool _pendingStarted;
     private uint _pendingTimestamp;
     private bool _pendingHasVcl;
@@ -47,8 +59,12 @@ public sealed class H264Mp4Writer : IDisposable
     private long _frameCount;
     private int _lastDuration = DefaultFrameDuration;
 
-    public H264Mp4Writer(string path, int fallbackWidth = 1280, int fallbackHeight = 720)
+    /// <param name="sps">Parameter sets already seen in this stream, if any. Cameras may send
+    /// them only once, so a new segment cannot rely on receiving them again.</param>
+    public H264Mp4Writer(string path, int fallbackWidth = 1280, int fallbackHeight = 720, byte[]? sps = null, byte[]? pps = null)
     {
+        _sps = sps;
+        _pps = pps;
         FilePath = path;
         _fallbackWidth = fallbackWidth > 0 ? fallbackWidth : 1280;
         _fallbackHeight = fallbackHeight > 0 ? fallbackHeight : 720;
@@ -71,6 +87,18 @@ public sealed class H264Mp4Writer : IDisposable
     public int Height => _height;
 
     public int FrameCount { get; private set; }
+
+    /// <summary>True once the recording has a decodable starting point.</summary>
+    public bool HasStarted
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _accepting && _headerWritten;
+            }
+        }
+    }
 
     public long BytesWritten { get; private set; }
 
@@ -105,11 +133,26 @@ public sealed class H264Mp4Writer : IDisposable
             TrackFrame(rtpTimestamp);
             ParsePayload(payload, rtpTimestamp);
 
-            if (!_headerWritten && _sps is not null && _pps is not null)
+            if (_accepting)
             {
                 WriteHeader();
             }
         }
+    }
+
+    /// <summary>Drops a half-received NAL unit after packet loss instead of writing it corrupted.</summary>
+    public void NotifyPacketLoss()
+    {
+        lock (_sync)
+        {
+            DropFragment();
+        }
+    }
+
+    private void DropFragment()
+    {
+        _fragment?.Dispose();
+        _fragment = null;
     }
 
     private void ParsePayload(ReadOnlySpan<byte> payload, uint timestamp)
@@ -153,6 +196,12 @@ public sealed class H264Mp4Writer : IDisposable
                     _fragment?.Dispose();
                     _fragment = new MemoryStream(payload.Length + 32);
                     _fragment.WriteByte(reconstructedHeader);
+                    _fragmentTimestamp = timestamp;
+                }
+                else if (_fragmentTimestamp != timestamp)
+                {
+                    // The end of the previous NAL unit was lost.
+                    DropFragment();
                 }
 
                 if (_fragment is not null)
@@ -176,6 +225,7 @@ public sealed class H264Mp4Writer : IDisposable
     }
 
     private MemoryStream? _fragment;
+    private uint _fragmentTimestamp;
 
     private void AddNal(ReadOnlySpan<byte> nal, uint timestamp)
     {
@@ -186,25 +236,45 @@ public sealed class H264Mp4Writer : IDisposable
 
         var type = nal[0] & 0x1F;
 
-        switch (type)
+        if (type is 9 or 12)
         {
-            case 7:
-                _sps = nal.ToArray();
-                return;
-            case 8:
-                _pps = nal.ToArray();
-                return;
-            case 9: // access unit delimiter
-            case 12: // filler data
-                return;
+            // Access unit delimiters and filler data carry no picture.
+            return;
         }
 
-        var isVcl = type is >= 1 and <= 5;
-
+        // Close the previous picture first, so it is stored with the parameter sets it used.
         if (_pendingStarted && timestamp != _pendingTimestamp)
         {
             EmitAccessUnit();
         }
+
+        if (type is 7 or 8)
+        {
+            var headerSet = type == 7 ? _headerSps : _headerPps;
+
+            if (type == 7)
+            {
+                _sps = nal.ToArray();
+            }
+            else
+            {
+                _pps = nal.ToArray();
+            }
+
+            if (_headerWritten && !nal.SequenceEqual(headerSet))
+            {
+                // The camera changed resolution or profile mid-recording. The file header is
+                // already on disk, so from here on the parameter sets travel with the video.
+                _inBandParameterSets = true;
+            }
+
+            if (!_inBandParameterSets)
+            {
+                return;
+            }
+        }
+
+        var isVcl = type is >= 1 and <= 5;
 
         if (!_pendingStarted)
         {
@@ -240,13 +310,36 @@ public sealed class H264Mp4Writer : IDisposable
             return;
         }
 
-        var data = BuildSample(nals);
         var key = nals.Any(n => (n[0] & 0x1F) == 5);
+
+        if (!_accepting)
+        {
+            // Frames before the first keyframe reference pictures that are not in this file:
+            // players would show grey or smeared video until the next keyframe.
+            if (!key)
+            {
+                if (!_hasSkippedFrame)
+                {
+                    _hasSkippedFrame = true;
+                    _firstSkippedTimestamp = timestamp;
+                }
+
+                if (timestamp - _firstSkippedTimestamp < KeyFrameWaitTicks)
+                {
+                    return;
+                }
+            }
+
+            _accepting = true;
+            WriteHeader();
+        }
+
+        var data = BuildSample(nals);
 
         if (_heldSample is { } held)
         {
             var delta = (int)(timestamp - _heldTimestamp);
-            if (delta <= 0 || delta > Timescale * 2)
+            if (delta <= 0 || delta > MaxFrameGap)
             {
                 delta = _lastDuration;
             }
@@ -327,6 +420,8 @@ public sealed class H264Mp4Writer : IDisposable
 
         Write(BuildMoov());
 
+        _headerSps = _sps;
+        _headerPps = _pps;
         _headerWritten = true;
 
         foreach (var sample in _bufferedSamples)
@@ -394,7 +489,9 @@ public sealed class H264Mp4Writer : IDisposable
     private byte[] BuildAvc1(byte[] avcC)
     {
         var compressor = new byte[32];
-        Ascii("RingControl").CopyTo(compressor, 0);
+        var name = Ascii("RingControl");
+        compressor[0] = (byte)name.Length; // Pascal string: length byte first.
+        name.CopyTo(compressor, 1);
 
         return Concat(
             new byte[6],
@@ -431,6 +528,13 @@ public sealed class H264Mp4Writer : IDisposable
         BinaryPrimitives.WriteUInt16BigEndian(buffer.AsSpan(offset, 2), (ushort)pps.Length);
         offset += 2;
         pps.CopyTo(buffer, offset);
+
+        if (buffer[1] is 100 or 110 or 122 or 144)
+        {
+            // High profiles require the chroma format and bit depth (4:2:0, 8 bits) here.
+            return Concat(buffer, new byte[] { 0xFD, 0xF8, 0xF8, 0x00 });
+        }
+
         return buffer;
     }
 
@@ -528,27 +632,35 @@ public sealed class H264Mp4Writer : IDisposable
                 return;
             }
 
-            EmitAccessUnit();
-
-            if (_heldSample is { } held)
-            {
-                AppendSample(held with { Duration = _lastDuration });
-                _heldSample = null;
-            }
-
-            FlushFragment();
-
-            _disposed = true;
-
             try
             {
-                _fragment?.Dispose();
-                _file.Flush();
-                _file.Dispose();
+                EmitAccessUnit();
+
+                if (_heldSample is { } held)
+                {
+                    AppendSample(held with { Duration = _lastDuration });
+                    _heldSample = null;
+                }
+
+                if (_headerWritten)
+                {
+                    FlushFragment();
+                }
             }
-            catch
+            finally
             {
-                // Never throw while closing a recording.
+                // Whatever happens (a full disk, for example) the file handle must be released.
+                _disposed = true;
+                DropFragment();
+
+                try
+                {
+                    _file.Dispose();
+                }
+                catch
+                {
+                    // The error that matters was already raised by the write above.
+                }
             }
         }
     }

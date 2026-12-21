@@ -71,9 +71,8 @@ public sealed class AppSettings
     {
         try
         {
-            Directory.CreateDirectory(DirectoryPath);
             var json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(FilePath, json);
+            RingControl.Core.Platform.AtomicFile.WriteAllText(FilePath, json);
         }
         catch (Exception ex)
         {

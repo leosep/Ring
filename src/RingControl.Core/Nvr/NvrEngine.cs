@@ -13,8 +13,11 @@ public sealed class NvrEngine : IAsyncDisposable
     private readonly RingApiClient _api;
     private readonly NvrOptions _options;
     private readonly Action<string>? _log;
-    private readonly List<DeviceRecorder> _recorders = new();
+    private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly CancellationTokenSource _cts = new();
+
+    // Replaced, never modified: the UI, the retention task and the status loop read it freely.
+    private volatile DeviceRecorder[] _recorders = Array.Empty<DeviceRecorder>();
 
     private Task? _retentionTask;
     private bool _started;
@@ -40,34 +43,57 @@ public sealed class NvrEngine : IAsyncDisposable
 
     public async Task StartAsync(IReadOnlyList<RingDevice> devices, CancellationToken ct = default)
     {
-        if (_started)
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            return;
+            if (_started)
+            {
+                return;
+            }
+
+            if (_cts.IsCancellationRequested)
+            {
+                throw new InvalidOperationException("A stopped NVR engine cannot be started again.");
+            }
+
+            Directory.CreateDirectory(_options.RootFolder);
+            _started = true;
+            await SyncCoreAsync(devices).ConfigureAwait(false);
+            _retentionTask = Task.Run(() => RetentionLoopAsync(_cts.Token), CancellationToken.None);
         }
-
-        _started = true;
-        Directory.CreateDirectory(_options.RootFolder);
-
-        await SyncDevicesAsync(devices, ct).ConfigureAwait(false);
-
-        _retentionTask = Task.Run(() => RetentionLoopAsync(_cts.Token), CancellationToken.None);
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     /// <summary>
     /// Reconciles the running recorders with the current device list: recorders for cameras
     /// that went offline (or were removed from the account) are stopped, new cameras are
-    /// started. Called by the daemon periodically so the NVR survives Ring outages.
+    /// started and recorders that died are restarted. Called periodically by the daemon and
+    /// by the desktop app so the NVR survives Ring outages.
     /// </summary>
     public async Task SyncDevicesAsync(IReadOnlyList<RingDevice> devices, CancellationToken ct = default)
     {
-        if (!_started)
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            return;
+            if (_started)
+            {
+                await SyncCoreAsync(devices).ConfigureAwait(false);
+            }
         }
+        finally
+        {
+            _gate.Release();
+        }
+    }
 
+    private async Task SyncCoreAsync(IReadOnlyList<RingDevice> devices)
+    {
         var selected = SelectDevices(devices);
 
-        foreach (var recorder in _recorders.ToList())
+        foreach (var recorder in _recorders)
         {
             if (selected.Any(d => d.Id == recorder.Device.Id))
             {
@@ -75,41 +101,31 @@ public sealed class NvrEngine : IAsyncDisposable
             }
 
             Log($"NVR disabled for {recorder.Device.Name} (offline or no longer selected).");
-            recorder.StatusChanged -= OnRecorderStatus;
-            _recorders.Remove(recorder);
-
-            try
-            {
-                await recorder.StopAsync().ConfigureAwait(false);
-            }
-            catch
-            {
-                // Keep reconciling the rest.
-            }
-
-            await recorder.DisposeAsync().ConfigureAwait(false);
+            _recorders = _recorders.Where(r => r != recorder).ToArray();
+            await ShutDownAsync(recorder).ConfigureAwait(false);
         }
 
         foreach (var device in selected)
         {
-            if (_recorders.Any(r => r.Device.Id == device.Id))
+            if (GetRecorder(device.Id) is { } existing)
             {
-                continue;
-            }
+                if (!existing.IsRunning)
+                {
+                    Log($"Restarting the NVR for {device.Name}.");
+                    await existing.StartAsync().ConfigureAwait(false);
+                }
 
-            if (_recorders.Count >= _options.MaxConcurrentStreams)
-            {
-                break;
+                continue;
             }
 
             var recorder = new DeviceRecorder(_api, device, _options, Storage, Log);
             recorder.StatusChanged += OnRecorderStatus;
-            _recorders.Add(recorder);
+            _recorders = _recorders.Append(recorder).ToArray();
             await recorder.StartAsync().ConfigureAwait(false);
             Log($"NVR enabled for {device.Name} ({_options.Mode}).");
         }
 
-        if (_recorders.Count == 0)
+        if (_recorders.Length == 0)
         {
             Log("No cameras available for the NVR (offline or filtered by settings).");
         }
@@ -120,6 +136,20 @@ public sealed class NvrEngine : IAsyncDisposable
         .OrderBy(d => d.Name, StringComparer.CurrentCultureIgnoreCase)
         .Take(_options.MaxConcurrentStreams)
         .ToList();
+
+    private async Task ShutDownAsync(DeviceRecorder recorder)
+    {
+        recorder.StatusChanged -= OnRecorderStatus;
+
+        try
+        {
+            await recorder.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Log($"Error stopping {recorder.Device.Name}: {ex.Message}");
+        }
+    }
 
     public DeviceRecorder? GetRecorder(long deviceId)
         => _recorders.FirstOrDefault(r => r.Device.Id == deviceId);
@@ -140,16 +170,7 @@ public sealed class NvrEngine : IAsyncDisposable
 
     public int EnforceRetention()
     {
-        var active = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var recorder in _recorders)
-        {
-            var file = recorder.GetStatus().CurrentFile;
-            if (!string.IsNullOrWhiteSpace(file))
-            {
-                active.Add(file);
-            }
-        }
-
+        var active = _recorders.SelectMany(r => r.ActiveFiles).ToHashSet(StringComparer.OrdinalIgnoreCase);
         return Storage.EnforceRetention(_options, active);
     }
 
@@ -187,73 +208,45 @@ public sealed class NvrEngine : IAsyncDisposable
     private void Log(string message)
     {
         _log?.Invoke(message);
-        Message?.Invoke(this, message);
+
+        try
+        {
+            Message?.Invoke(this, message);
+        }
+        catch
+        {
+            // A UI handler must never break the NVR.
+        }
     }
 
     public async Task StopAsync()
     {
-        if (!_started)
-        {
-            return;
-        }
+        _cts.Cancel();
 
-        _started = false;
-
+        await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            _cts.Cancel();
-        }
-        catch
-        {
-            // Ignore.
-        }
+            _started = false;
 
-        if (_retentionTask is not null)
-        {
-            try
+            if (_retentionTask is not null)
             {
                 await _retentionTask.ConfigureAwait(false);
-            }
-            catch
-            {
-                // Ignore.
+                _retentionTask = null;
             }
 
-            _retentionTask = null;
+            // In parallel: closing a camera takes a few seconds and systemd limits the total.
+            var recorders = _recorders;
+            _recorders = Array.Empty<DeviceRecorder>();
+            await Task.WhenAll(recorders.Select(ShutDownAsync)).ConfigureAwait(false);
         }
-
-        foreach (var recorder in _recorders)
+        finally
         {
-            recorder.StatusChanged -= OnRecorderStatus;
+            _gate.Release();
         }
-
-        foreach (var recorder in _recorders)
-        {
-            try
-            {
-                await recorder.StopAsync().ConfigureAwait(false);
-            }
-            catch
-            {
-                // Keep stopping the rest.
-            }
-
-            try
-            {
-                await recorder.DisposeAsync().ConfigureAwait(false);
-            }
-            catch
-            {
-                // Ignore disposal errors.
-            }
-        }
-
-        _recorders.Clear();
     }
 
     public async ValueTask DisposeAsync()
     {
         await StopAsync().ConfigureAwait(false);
-        _cts.Dispose();
     }
 }

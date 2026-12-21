@@ -41,7 +41,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     private string? errorMessage;
 
     [ObservableProperty]
-    private string statusMessage = "Conectado a Ring.";
+    private string statusMessage = "Connected to Ring.";
 
     [ObservableProperty]
     private bool isRefreshing;
@@ -93,8 +93,12 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
         {
             var preferredId = SelectedDevice?.Device.Id ?? _settings.LastDeviceId;
             var devices = await _session.RequireApi().GetDevicesAsync();
+            if (_disposed)
+            {
+                return;
+            }
 
-            foreach (var device in Devices)
+            foreach (var device in Devices.ToList())
             {
                 // Dispose, not just deactivate: a refresh creates new view models and the
                 // old ones would otherwise leak their timers and subscriptions.
@@ -190,7 +194,7 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
 
         await Nvr.DisposeAsync();
 
-        foreach (var device in Devices)
+        foreach (var device in Devices.ToList())
         {
             await device.DisposeAsync();
         }

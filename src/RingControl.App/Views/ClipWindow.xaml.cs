@@ -76,7 +76,9 @@ public partial class ClipWindow : Window
             _player.EndReached += (_, _) => OnUi(() =>
             {
                 PlayButton.Content = "\uE768";
+                _updating = true;
                 SeekBar.Value = 0;
+                _updating = false;
             });
             _player.EncounteredError += (_, _) => OnUi(() =>
                 ShowStatus("Could not play the recording.", isError: true));
@@ -144,6 +146,17 @@ public partial class ClipWindow : Window
         }
         else
         {
+            // After the end LibVLC needs a stop before it can play from the start again.
+            if (_player.State == VLCState.Ended)
+            {
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    _player?.Stop();
+                    _player?.Play();
+                });
+                return;
+            }
+
             _player.Play();
         }
     }
@@ -178,7 +191,7 @@ public partial class ClipWindow : Window
 
         var maximized = WindowState == WindowState.Maximized;
         MaximizeButton.Content = maximized ? "\uE923" : "\uE922";
-        MaximizeButton.ToolTip = maximized ? "Restaurar" : "Maximizar";
+        MaximizeButton.ToolTip = maximized ? "Restore" : "Maximize";
     }
 
     private void Minimize_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;

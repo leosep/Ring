@@ -123,9 +123,11 @@ internal static class JsonHelpers
 
         if (value is JsonValue jsonValue)
         {
-            if (jsonValue.TryGetValue<long>(out var millis))
+            if (jsonValue.TryGetValue<long>(out var number))
             {
-                return DateTimeOffset.FromUnixTimeMilliseconds(millis);
+                // Ring mixes epoch seconds and milliseconds between endpoints.
+                var millis = Math.Abs(number) < 100_000_000_000 ? number * 1000 : number;
+                return millis is >= 0 and <= 253_402_300_799_999 ? DateTimeOffset.FromUnixTimeMilliseconds(millis) : null;
             }
 
             if (jsonValue.TryGetValue<string>(out var text) && DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed))
@@ -183,6 +185,8 @@ public sealed class RingDevice
     public bool IsCharging { get; set; }
     public bool HasLight { get; set; }
     public bool HasSiren { get; set; }
+    public bool LightOn { get; set; }
+    public bool SirenOn { get; set; }
     public bool MotionDetectionEnabled { get; set; } = true;
     public bool ChimeEnabled { get; set; }
     public bool LiveViewDisabled { get; set; }
@@ -223,6 +227,8 @@ public sealed class RingDevice
             IsCharging = node.Bool("external_connection") == true,
             HasLight = node.Has("led_status"),
             HasSiren = node.Has("siren_status"),
+            LightOn = string.Equals(node.Str("led_status") ?? node.Node("led_status").Str("state"), "on", StringComparison.OrdinalIgnoreCase),
+            SirenOn = (node.Node("siren_status").Long("seconds_remaining") ?? 0) > 0,
             MotionDetectionEnabled = settings?.Bool("motion_detection_enabled") ?? true,
             ChimeEnabled = settings?.Node("chime_settings")?.Bool("enable") ?? false,
             LiveViewDisabled = settings?.Bool("live_view_disabled") ?? false,

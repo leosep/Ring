@@ -35,6 +35,8 @@ public sealed partial class DeviceViewModel : ObservableObject, IAsyncDisposable
     private Media? _media;
     private VlcMediaPlayer? _player;
     private bool _sharedPreview;
+    private int _liveGeneration;
+    private volatile bool _recordingFailed;
     private bool _active;
     private bool _disposed;
     private DateTimeOffset _lastForcedSnapshot = DateTimeOffset.MinValue;
@@ -54,6 +56,8 @@ public sealed partial class DeviceViewModel : ObservableObject, IAsyncDisposable
         _uiTimer.Tick += (_, _) => UpdateStats();
         MotionOn = device.MotionDetectionEnabled;
         ChimeOn = device.ChimeEnabled;
+        LightOn = device.LightOn;
+        SirenOn = device.SirenOn;
     }
 
     public RingDevice Device { get; }
@@ -185,7 +189,8 @@ public sealed partial class DeviceViewModel : ObservableObject, IAsyncDisposable
 
         _ = SnapshotLoopAsync(ct);
 
-        if (_settings.AutoStartLive && CanStartLive)
+        // The user may have moved to another camera while the data was loading.
+        if (_settings.AutoStartLive && CanStartLive && !ct.IsCancellationRequested && _active)
         {
             await StartLiveAsync();
         }
@@ -465,6 +470,10 @@ public sealed partial class DeviceViewModel : ObservableObject, IAsyncDisposable
             return;
         }
 
+        // Each attempt gets a number: a slow attempt that the user already stopped must not
+        // stop (or take over) the session that replaced it.
+        var generation = ++_liveGeneration;
+
         IsConnecting = true;
         LiveError = null;
         ActionError = null;
@@ -491,7 +500,7 @@ public sealed partial class DeviceViewModel : ObservableObject, IAsyncDisposable
             if (attach == PreviewAttachResult.Busy)
             {
                 LiveError = "The NVR is recording an event from this camera. Wait a few seconds and try again.";
-                await StopLiveAsync();
+                IsConnecting = false;
                 return;
             }
 
@@ -503,32 +512,50 @@ public sealed partial class DeviceViewModel : ObservableObject, IAsyncDisposable
 
             if (attach == PreviewAttachResult.Shared)
             {
-                await StartSharedPreviewAsync(nvrRecorder!, preview, ct);
+                await StartSharedPreviewAsync(nvrRecorder!, preview, generation, ct);
             }
             else
             {
-                await StartDirectPreviewAsync(ct);
+                await StartDirectPreviewAsync(generation, ct);
             }
         }
         catch (OperationCanceledException)
         {
-            await StopLiveAsync();
+            if (generation == _liveGeneration)
+            {
+                await StopLiveAsync();
+            }
         }
         catch (Exception ex)
         {
-            AppLog.Error("Live view", ex);
-            LiveError = ex is TimeoutException
-                ? "Ring did not respond in time. Try again."
-                : ex.Message;
-            await StopLiveAsync();
+            if (generation == _liveGeneration)
+            {
+                AppLog.Error("Live view", ex);
+                LiveError = ex is TimeoutException
+                    ? "Ring did not respond in time. Try again."
+                    : ex.Message;
+                await StopLiveAsync();
+            }
         }
         finally
         {
-            IsConnecting = false;
+            if (generation == _liveGeneration)
+            {
+                IsConnecting = false;
+            }
         }
     }
 
-    private async Task StartDirectPreviewAsync(CancellationToken ct)
+    private void ThrowIfSuperseded(int generation, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (generation != _liveGeneration || _disposed)
+        {
+            throw new OperationCanceledException("The live view was stopped.");
+        }
+    }
+
+    private async Task StartDirectPreviewAsync(int generation, CancellationToken ct)
     {
         var stream = new RingLiveStream(_session.RequireApi(), Device,
             message => AppLog.Write($"[live:{Device.Id}] {message}"));
@@ -536,8 +563,10 @@ public sealed partial class DeviceViewModel : ObservableObject, IAsyncDisposable
         _stream = stream;
         stream.StatusChanged += OnStreamStatusChanged;
         stream.VideoPayload += OnVideoPayload;
+        stream.PacketsLost += OnPacketsLost;
 
         await stream.StartAsync(ct);
+        ThrowIfSuperseded(generation, ct);
 
         if (string.IsNullOrWhiteSpace(stream.SdpFilePath))
         {
@@ -556,15 +585,20 @@ public sealed partial class DeviceViewModel : ObservableObject, IAsyncDisposable
     /// Plays the stream that the NVR is already recording. This avoids a second Ring session,
     /// which the camera would reject, and keeps the recording uninterrupted.
     /// </summary>
-    private async Task StartSharedPreviewAsync(DeviceRecorder recorder, LivePreviewSource? source, CancellationToken ct)
+    private async Task StartSharedPreviewAsync(DeviceRecorder recorder, LivePreviewSource? source, int generation, CancellationToken ct)
     {
         recorder.PreviewSourceChanged += OnPreviewSourceChanged;
         recorder.StatusChanged += OnPreviewRecorderStatus;
+
+        // Recording from the preview uses the NVR's video, since there is no stream of our own.
+        recorder.VideoPayload += OnVideoPayload;
+        recorder.PacketsLost += OnPacketsLost;
 
         if (source is null)
         {
             LiveStatus = "Waiting for the NVR signal…";
             source = await WaitForPreviewSourceAsync(recorder, ct);
+            ThrowIfSuperseded(generation, ct);
         }
 
         await CreatePlayerAsync(source.SdpFilePath);
@@ -742,6 +776,8 @@ public sealed partial class DeviceViewModel : ObservableObject, IAsyncDisposable
 
     private async Task StopLiveAsync()
     {
+        _liveGeneration++;
+
         var previewRecorder = _previewRecorder;
         _previewRecorder = null;
         _sharedPreview = false;
@@ -750,6 +786,8 @@ public sealed partial class DeviceViewModel : ObservableObject, IAsyncDisposable
         {
             previewRecorder.PreviewSourceChanged -= OnPreviewSourceChanged;
             previewRecorder.StatusChanged -= OnPreviewRecorderStatus;
+            previewRecorder.VideoPayload -= OnVideoPayload;
+            previewRecorder.PacketsLost -= OnPacketsLost;
             previewRecorder.EndPreview();
         }
 
@@ -761,6 +799,7 @@ public sealed partial class DeviceViewModel : ObservableObject, IAsyncDisposable
             stream.ForwardEnabled = false;
             stream.StatusChanged -= OnStreamStatusChanged;
             stream.VideoPayload -= OnVideoPayload;
+            stream.PacketsLost -= OnPacketsLost;
         }
 
         DisposePlayer();
@@ -801,10 +840,22 @@ public sealed partial class DeviceViewModel : ObservableObject, IAsyncDisposable
     {
         OnUi(() =>
         {
+            if (sender != _stream)
+            {
+                // A session that was already replaced or stopped.
+                return;
+            }
+
             LiveStatus = e.Message;
 
             if (e.State == LiveStreamState.Failed)
             {
+                LiveError = e.Message;
+                _ = StopLiveAsync();
+            }
+            else if (e.State == LiveStreamState.Stopped && !IsConnecting)
+            {
+                // Ring or the network ended the session: do not leave a frozen player.
                 LiveError = e.Message;
                 _ = StopLiveAsync();
             }
@@ -846,11 +897,18 @@ public sealed partial class DeviceViewModel : ObservableObject, IAsyncDisposable
                 LiveStatus = "Live view (shared with the NVR)";
             }
         }
+        catch (OperationCanceledException)
+        {
+            // The live view was closed meanwhile.
+        }
         catch (Exception ex)
         {
             AppLog.Error("Resume shared live view", ex);
-            LiveError = "Could not resume the live view: " + ex.Message;
-            await StopLiveAsync();
+            if (_sharedPreview)
+            {
+                LiveError = "Could not resume the live view: " + ex.Message;
+                await StopLiveAsync();
+            }
         }
     }
 
@@ -883,7 +941,7 @@ public sealed partial class DeviceViewModel : ObservableObject, IAsyncDisposable
     private void OnVideoPayload(byte[] payload, uint timestamp)
     {
         var recorder = _recorder;
-        if (recorder is null)
+        if (recorder is null || _recordingFailed)
         {
             return;
         }
@@ -894,9 +952,23 @@ public sealed partial class DeviceViewModel : ObservableObject, IAsyncDisposable
         }
         catch (Exception ex)
         {
+            // Usually a full disk. Stop once, instead of failing on every packet.
+            _recordingFailed = true;
             AppLog.Write("H.264 recording: " + ex.Message);
+            OnUi(() =>
+            {
+                if (_recorder != recorder)
+                {
+                    return;
+                }
+
+                ActionError = "The recording stopped: " + ex.Message;
+                _ = StopRecordingAsync(convert: true);
+            });
         }
     }
+
+    private void OnPacketsLost() => _recorder?.NotifyPacketLoss();
 
     [RelayCommand]
     private async Task ToggleRecordAsync()
@@ -921,6 +993,7 @@ public sealed partial class DeviceViewModel : ObservableObject, IAsyncDisposable
 
             var recorder = new H264RtpRecorder();
             recorder.Start(path);
+            _recordingFailed = false;
             _recorder = recorder;
 
             IsRecording = true;
@@ -954,6 +1027,22 @@ public sealed partial class DeviceViewModel : ObservableObject, IAsyncDisposable
 
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
         {
+            return;
+        }
+
+        if (new FileInfo(path).Length == 0)
+        {
+            // Nothing was received (no keyframe yet): do not leave an empty file behind.
+            try
+            {
+                File.Delete(path);
+            }
+            catch
+            {
+                // Ignore.
+            }
+
+            _report($"{Device.Name}: nothing was recorded (no video was received).");
             return;
         }
 
@@ -1008,7 +1097,7 @@ public sealed partial class DeviceViewModel : ObservableObject, IAsyncDisposable
         var dialog = new SaveFileDialog
         {
             Title = "Save snapshot",
-            Filter = "Imagen JPEG (*.jpg)|*.jpg",
+            Filter = "JPEG image (*.jpg)|*.jpg",
             FileName = $"{PathUtil.SafeFileName(Device.Name, "camera")}_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.jpg",
             InitialDirectory = GetSnapshotRoot(),
         };
@@ -1102,7 +1191,11 @@ public sealed partial class DeviceViewModel : ObservableObject, IAsyncDisposable
         var target = !ChimeOn;
         await RunActionAsync(
             () => _session.RequireApi().SetChimeAsync(Device.Id, target),
-            () => ChimeOn = target,
+            () =>
+            {
+                ChimeOn = target;
+                Device.ChimeEnabled = target;
+            },
             target ? "turn on the doorbell" : "turn off the doorbell");
     }
 
@@ -1197,11 +1290,11 @@ public sealed partial class DeviceViewModel : ObservableObject, IAsyncDisposable
                 return;
             }
 
-            var progress = new Progress<double>(p => item.Status = $"Descargando… {p * 100:0}%");
+            var progress = new Progress<double>(p => item.Status = $"Downloading… {p * 100:0}%");
             var ct = _cts?.Token ?? CancellationToken.None;
             await _session.RequireApi().DownloadFileAsync(url, dialog.FileName, progress, ct);
 
-            item.Status = "Guardado";
+            item.Status = "Saved";
             _report("Recording saved: " + dialog.FileName);
         }
         catch (OperationCanceledException)

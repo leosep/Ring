@@ -23,8 +23,20 @@ public sealed class TokenStore
             : new StoredSession(session.RefreshToken, session.HardwareId, session.Email);
     }
 
-    public void Save(string refreshToken, string hardwareId, string? email)
-        => _store.Save(new StoredRingSession(refreshToken, hardwareId, email));
+    /// <summary>Never throws: a failure to persist must not break the running session.</summary>
+    public bool Save(string refreshToken, string hardwareId, string? email)
+    {
+        try
+        {
+            _store.Save(new StoredRingSession(refreshToken, hardwareId, email));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("Could not save the Ring session", ex);
+            return false;
+        }
+    }
 
     public void Clear() => _store.Clear();
 }

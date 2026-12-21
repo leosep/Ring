@@ -87,6 +87,7 @@ internal static class NvrCommand
 
         using var shutdown = new CancellationTokenSource();
         var registrations = RegisterSignals(shutdown);
+        using var stopEvent = RegisterStopEvent(shutdown);
 
         WritePid(Environment.ProcessId);
         var status = new DaemonStatus
@@ -101,10 +102,13 @@ internal static class NvrCommand
 
         try
         {
-            using var session = CliSession.Open();
-            log.Write($"Ring session active for {session.Email ?? session.HardwareId}.");
+            status.Save(StatusPath);
 
-            var devices = await session.Api.GetDevicesAsync(shutdown.Token).ConfigureAwait(false);
+            // At boot the network is often not ready yet: keep trying instead of exiting, so
+            // the service does not depend on systemd restart limits.
+            var (session, devices) = await ConnectWithRetryAsync(log, shutdown.Token).ConfigureAwait(false);
+            using var sessionScope = session;
+            log.Write($"Ring session active for {session.Email ?? session.HardwareId}.");
             log.Write($"Cameras in the account: {devices.Count}.");
 
             await using var engine = new NvrEngine(session.Api, options, log.Write);
@@ -132,6 +136,16 @@ internal static class NvrCommand
         {
             log.Write("NVR cancelled.");
         }
+        catch (CliException ex)
+        {
+            log.Write("The NVR could not start: " + ex.Message);
+            Ui.Error(ex.Message);
+            status.Running = false;
+            status.UpdatedAt = DateTimeOffset.Now;
+            status.Save(StatusPath);
+            DeletePid();
+            return ex.ExitCode;
+        }
         catch (Exception ex)
         {
             log.Write("The NVR stopped because of an error: " + ex);
@@ -155,6 +169,67 @@ internal static class NvrCommand
         DeletePid();
         log.Write("NVR stopped.");
         return 0;
+    }
+
+    private static async Task<(CliSession Session, IReadOnlyList<RingDevice> Devices)> ConnectWithRetryAsync(
+        DaemonLog log, CancellationToken ct)
+    {
+        var delay = TimeSpan.FromSeconds(5);
+
+        while (true)
+        {
+            CliSession? session = null;
+            try
+            {
+                session = CliSession.Open();
+                var devices = await session.Api.GetDevicesAsync(ct).ConfigureAwait(false);
+                return (session, devices);
+            }
+            catch (CliException ex) when (ex.ExitCode != CliSession.TransientExitCode)
+            {
+                session?.Dispose();
+                throw;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                session?.Dispose();
+                log.Write($"Could not connect to Ring ({ex.Message}); retrying in {(int)delay.TotalSeconds} s.");
+            }
+
+            await Task.Delay(delay, ct).ConfigureAwait(false);
+            delay = TimeSpan.FromSeconds(Math.Min(delay.TotalSeconds * 2, 300));
+        }
+    }
+
+    private static string StopEventName(int pid) => $@"Local\RingControl.Nvr.Stop.{pid}";
+
+    /// <summary>Windows has no SIGTERM: "nvr stop" signals this event for a clean shutdown.</summary>
+    private static IDisposable? RegisterStopEvent(CancellationTokenSource shutdown)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return null;
+        }
+
+        try
+        {
+            var handle = new EventWaitHandle(false, EventResetMode.ManualReset, StopEventName(Environment.ProcessId));
+            var wait = ThreadPool.RegisterWaitForSingleObject(handle, (_, _) => TryCancel(shutdown), null, Timeout.Infinite, executeOnlyOnce: true);
+            return new StopEventRegistration(handle, wait);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private sealed class StopEventRegistration(EventWaitHandle handle, RegisteredWaitHandle wait) : IDisposable
+    {
+        public void Dispose()
+        {
+            wait.Unregister(null);
+            handle.Dispose();
+        }
     }
 
     private static async Task<int> RunOnceAsync(NvrOptions options, CliArgs args)
@@ -189,8 +264,22 @@ internal static class NvrCommand
             Ui.Info($"Recording {seconds} s from {device.Name}…");
 
             await using var recorder = new DeviceRecorder(session.Api, device, options, storage, log.Write);
-            var ok = await recorder.RecordNowAsync(TimeSpan.FromSeconds(seconds)).ConfigureAwait(false);
-            var clip = storage.ListClips(device.Id).OrderByDescending(c => c.StartedAt).FirstOrDefault();
+            var started = DateTimeOffset.Now.AddSeconds(-1);
+            var ok = false;
+            try
+            {
+                ok = await recorder.RecordNowAsync(TimeSpan.FromSeconds(seconds)).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                log.Write($"{device.Name}: {ex.Message}");
+            }
+
+            // Only a clip from this run counts, not one left by an earlier recording.
+            var clip = storage.ListClips(device.Id)
+                .Where(c => c.StartedAt >= started && c.Complete)
+                .OrderByDescending(c => c.StartedAt)
+                .FirstOrDefault();
 
             if (!ok || clip is null)
             {
@@ -373,14 +462,25 @@ internal static class NvrCommand
         {
             using var process = Process.GetProcessById(pid);
 
-            if (!process.ProcessName.Contains("ringcontrol", StringComparison.OrdinalIgnoreCase))
+            if (!DaemonStatus.IsRingControl(process))
             {
                 throw new CliException($"Process {pid} does not look like RingControl. It was not stopped for safety.");
             }
 
             if (OperatingSystem.IsWindows())
             {
-                process.Kill(entireProcessTree: false);
+                // Ask for a clean stop so the open recordings are finished properly.
+                if (!EventWaitHandle.TryOpenExisting(StopEventName(pid), out var stopEvent))
+                {
+                    process.Kill(entireProcessTree: false);
+                }
+                else
+                {
+                    using (stopEvent)
+                    {
+                        stopEvent.Set();
+                    }
+                }
             }
             else
             {
@@ -396,6 +496,14 @@ internal static class NvrCommand
 
             Ui.Success("NVR stopped.");
             DeletePid();
+
+            if (DaemonStatus.Load(StatusPath) is { Running: true } stale)
+            {
+                stale.Running = false;
+                stale.UpdatedAt = DateTimeOffset.Now;
+                stale.Save(StatusPath);
+            }
+
             return 0;
         }
         catch (CliException)
@@ -478,10 +586,13 @@ internal static class NvrCommand
             var ids = new List<long>();
             foreach (var part in deviceIds.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
             {
-                if (long.TryParse(part, out var id))
+                // An empty list means "all cameras": a typo must not silently record everything.
+                if (!long.TryParse(part, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var id))
                 {
-                    ids.Add(id);
+                    throw new CliException($"--device needs camera IDs separated by commas (got '{part}'). See: ringcontrol devices");
                 }
+
+                ids.Add(id);
             }
 
             options.DeviceIds = ids;

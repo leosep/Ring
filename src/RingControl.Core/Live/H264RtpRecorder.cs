@@ -12,6 +12,7 @@ public sealed class H264RtpRecorder : IDisposable
     private readonly object _sync = new();
     private FileStream? _file;
     private MemoryStream? _fragment;
+    private uint _fragmentTimestamp;
     private byte[]? _sps;
     private byte[]? _pps;
     private bool _parameterSetsWritten;
@@ -132,6 +133,13 @@ public sealed class H264RtpRecorder : IDisposable
                         _fragment?.Dispose();
                         _fragment = new MemoryStream(payload.Length + 16);
                         _fragment.WriteByte(reconstructedHeader);
+                        _fragmentTimestamp = rtpTimestamp;
+                    }
+                    else if (_fragment is not null && _fragmentTimestamp != rtpTimestamp)
+                    {
+                        // The end of the previous NAL unit was lost.
+                        _fragment.Dispose();
+                        _fragment = null;
                     }
 
                     if (_fragment is not null)
@@ -155,6 +163,16 @@ public sealed class H264RtpRecorder : IDisposable
                     // 25-27 (MTAP), 29 (FU-B), 30-31 are not used by Ring.
                     break;
             }
+        }
+    }
+
+    /// <summary>Drops a half-received NAL unit after packet loss instead of writing it corrupted.</summary>
+    public void NotifyPacketLoss()
+    {
+        lock (_sync)
+        {
+            _fragment?.Dispose();
+            _fragment = null;
         }
     }
 
@@ -263,12 +281,11 @@ public sealed class H264RtpRecorder : IDisposable
     {
         try
         {
-            _file?.Flush();
             _file?.Dispose();
         }
         catch
         {
-            // Ignore flush errors on shutdown.
+            // Ignore flush errors on shutdown (for example a full disk).
         }
 
         _file = null;

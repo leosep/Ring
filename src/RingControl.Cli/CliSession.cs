@@ -114,6 +114,9 @@ internal sealed class CliSession : IDisposable
         return null;
     }
 
+    /// <summary>Exit code for errors that a retry can fix (no network yet, Ring outage).</summary>
+    public const int TransientExitCode = 4;
+
     public static CliSession Open()
     {
         var store = new SessionStore();
@@ -129,10 +132,16 @@ internal sealed class CliSession : IDisposable
         {
             tokens = auth.RefreshAsync(stored.RefreshToken).GetAwaiter().GetResult();
         }
-        catch (RingAuthException ex)
+        catch (RingAuthException ex) when (ex.StatusCode is 400 or 401)
         {
             http.Dispose();
             throw new CliException(ex.Message + "\nRun: ringcontrol login", 3);
+        }
+        catch (Exception ex)
+        {
+            // Network down or Ring unavailable: the saved session is still good.
+            http.Dispose();
+            throw new CliException(ex.Message, TransientExitCode);
         }
 
         var api = new RingApiClient(http, auth, hardwareId, tokens);

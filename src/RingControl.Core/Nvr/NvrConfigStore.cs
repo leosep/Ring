@@ -42,8 +42,16 @@ public sealed class NvrConfigStore
         }
         catch (Exception)
         {
-            // A corrupt or partially written file must not prevent the app from
-            // starting. Fall back to defaults; they are persisted on the next save.
+            // A corrupt file must not prevent the app from starting. Keep a copy, so the
+            // user's settings are not silently lost when the defaults are saved later.
+            try
+            {
+                File.Copy(_path, _path + ".invalid", overwrite: true);
+            }
+            catch
+            {
+                // Best effort.
+            }
             var defaults = new NvrOptions();
             defaults.Normalize();
             return defaults;
@@ -54,12 +62,6 @@ public sealed class NvrConfigStore
     {
         options.Normalize();
 
-        var directory = System.IO.Path.GetDirectoryName(_path);
-        if (!string.IsNullOrWhiteSpace(directory))
-        {
-            Directory.CreateDirectory(directory);
-        }
-
-        File.WriteAllText(_path, options.ToJson());
+        AtomicFile.WriteAllText(_path, options.ToJson());
     }
 }

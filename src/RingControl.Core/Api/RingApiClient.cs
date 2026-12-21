@@ -55,6 +55,13 @@ public sealed class RingApiClient : IDisposable
     /// <summary>Raised whenever Ring rotates the refresh token so the caller can persist it.</summary>
     public event EventHandler<RingTokens>? TokensRefreshed;
 
+    /// <summary>
+    /// Returns the refresh token currently saved on disk. The desktop app and the CLI share
+    /// that file: when one of them rotates the token, the other one recovers with it instead
+    /// of reporting an expired session.
+    /// </summary>
+    public Func<string?>? RefreshTokenFallback { get; set; }
+
     public async Task<IReadOnlyList<RingDevice>> GetDevicesAsync(CancellationToken ct = default)
     {
         using var response = await SendAsync(() => new HttpRequestMessage(HttpMethod.Get, ClientApi + "ring_devices?api_version=11"), ct).ConfigureAwait(false);
@@ -111,7 +118,7 @@ public sealed class RingApiClient : IDisposable
     {
         var query = force ? "?extras=force" : string.Empty;
         using var request = new HttpRequestMessage(HttpMethod.Get, SnapshotApi + deviceId + query);
-        request.Headers.TryAddWithoutValidation("Accept", "image/jpeg");
+        request.Headers.Accept.ParseAdd("image/jpeg");
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(timeoutSeconds, 5, 60)));
@@ -189,8 +196,10 @@ public sealed class RingApiClient : IDisposable
             var root = await ParseJsonAsync(response, ct).ConfigureAwait(false);
             return ParseHistory(root);
         }
-        catch (RingApiException)
+        catch (RingApiException ex) when (ex.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Forbidden)
         {
+            // This device has no history. Other errors (expired session, outage) must reach
+            // the caller so the NVR backs off instead of believing nothing happened.
             return Array.Empty<RingEvent>();
         }
     }
@@ -312,7 +321,7 @@ public sealed class RingApiClient : IDisposable
         }, ct).ConfigureAwait(false);
 
         var root = await ParseJsonAsync(response, ct).ConfigureAwait(false);
-        var ticket = root?["ticket"]?.GetValue<string>();
+        var ticket = root.Str("ticket");
         if (string.IsNullOrWhiteSpace(ticket))
         {
             throw new RingApiException("Ring did not return a ticket to start the live view.");
@@ -372,7 +381,7 @@ public sealed class RingApiClient : IDisposable
         var url = ClientApi + $"dings/{Uri.EscapeDataString(dingId)}/share/play?disable_redirect=true";
         using var response = await SendAsync(() => new HttpRequestMessage(HttpMethod.Get, url), ct).ConfigureAwait(false);
         var root = await ParseJsonAsync(response, ct).ConfigureAwait(false);
-        return root?["url"]?.GetValue<string>();
+        return root.Str("url");
     }
 
     public async Task<byte[]?> DownloadBytesAsync(string url, CancellationToken ct = default)
@@ -383,37 +392,110 @@ public sealed class RingApiClient : IDisposable
 
     public async Task DownloadFileAsync(string url, string destinationPath, IProgress<double>? progress = null, CancellationToken ct = default)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
+        var destination = Path.GetFullPath(destinationPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
 
-        using var response = await GetExternalAsync(url, ct).ConfigureAwait(false);
-        var total = response.Content.Headers.ContentLength ?? -1;
-        await using var source = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        await using var target = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.Read, 128 * 1024, useAsync: true);
+        // Download next to the target and rename at the end: a failed or cancelled download
+        // must not leave a truncated video that looks like a good one.
+        var partial = destination + ".part";
 
-        var buffer = new byte[128 * 1024];
-        long copied = 0;
-        int read;
-        while ((read = await source.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+        try
         {
-            await target.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-            copied += read;
-            if (total > 0)
+            using (var response = await GetExternalAsync(url, ct, stream: true).ConfigureAwait(false))
             {
-                progress?.Report(Math.Clamp((double)copied / total, 0, 1));
-            }
-        }
+                var total = response.Content.Headers.ContentLength ?? -1;
+                await using var source = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                await using var target = new FileStream(partial, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024, useAsync: true);
 
-        progress?.Report(1);
+                var buffer = new byte[128 * 1024];
+                long copied = 0;
+
+                while (true)
+                {
+                    // HttpClient.Timeout does not cover a streamed body: guard against a stall.
+                    using var stall = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    stall.CancelAfter(TimeSpan.FromSeconds(60));
+
+                    int read;
+                    try
+                    {
+                        read = await source.ReadAsync(buffer, stall.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        throw new RingApiException("The download stopped responding.");
+                    }
+
+                    if (read == 0)
+                    {
+                        break;
+                    }
+
+                    await target.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                    copied += read;
+                    if (total > 0)
+                    {
+                        progress?.Report(Math.Clamp((double)copied / total, 0, 1));
+                    }
+                }
+
+                if (total > 0 && copied != total)
+                {
+                    throw new RingApiException("The download was interrupted before it finished.");
+                }
+            }
+
+            File.Move(partial, destination, overwrite: true);
+            progress?.Report(1);
+        }
+        catch
+        {
+            try
+            {
+                File.Delete(partial);
+            }
+            catch
+            {
+                // Ignore.
+            }
+
+            throw;
+        }
     }
 
-    private async Task<HttpResponseMessage> GetExternalAsync(string url, CancellationToken ct)
+    /// <summary>Only Ring's own API gets the account's access token, never a third-party host.</summary>
+    private static bool IsRingApi(string url)
+        => Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
+           uri.Scheme == Uri.UriSchemeHttps &&
+           uri.Host.Equals("api.ring.com", StringComparison.OrdinalIgnoreCase);
+
+    private async Task<HttpResponseMessage> GetExternalAsync(string url, CancellationToken ct, bool stream = false)
     {
-        if (url.Contains("api.ring.com", StringComparison.OrdinalIgnoreCase))
+        if (IsRingApi(url))
         {
-            return await SendAsync(() => new HttpRequestMessage(HttpMethod.Get, url), ct).ConfigureAwait(false);
+            return await SendAsync(() => new HttpRequestMessage(HttpMethod.Get, url), ct, stream: stream).ConfigureAwait(false);
         }
 
-        var response = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var external) ||
+            (external.Scheme != Uri.UriSchemeHttps && external.Scheme != Uri.UriSchemeHttp))
+        {
+            throw new RingApiException("Ring returned an invalid download address.");
+        }
+
+        HttpResponseMessage response;
+        try
+        {
+            response = await _http.GetAsync(external,
+                stream ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            throw new RingApiException("Could not download the file.", null, null, ex);
+        }
         if (!response.IsSuccessStatusCode)
         {
             var status = response.StatusCode;
@@ -431,9 +513,17 @@ public sealed class RingApiClient : IDisposable
         _ = await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
     }
 
-    private async Task<HttpResponseMessage> SendAsync(Func<HttpRequestMessage> requestFactory, CancellationToken ct, bool isSessionRequest = false)
+    /// <param name="stream">Only for large downloads: the body is read later, so the client
+    /// timeout does not cover it. Every other response is fully buffered, which keeps a stalled
+    /// connection from hanging the caller forever.</param>
+    private async Task<HttpResponseMessage> SendAsync(Func<HttpRequestMessage> requestFactory, CancellationToken ct,
+        bool isSessionRequest = false, bool stream = false)
     {
-        for (var attempt = 0; ; attempt++)
+        var refreshed = false;
+        var serverRetries = 0;
+        var rateRetries = 0;
+
+        while (true)
         {
             await EnsureTokenAsync(ct).ConfigureAwait(false);
 
@@ -442,16 +532,21 @@ public sealed class RingApiClient : IDisposable
                 await EnsureSessionAsync(ct).ConfigureAwait(false);
             }
 
-            var request = requestFactory();
-            request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + _tokens.AccessToken);
+            var accessToken = _tokens.AccessToken;
+            using var request = requestFactory();
+            request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + accessToken);
             request.Headers.TryAddWithoutValidation("hardware_id", HardwareId);
             request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
-            request.Headers.TryAddWithoutValidation("Accept", "application/json");
+            if (request.Headers.Accept.Count == 0)
+            {
+                request.Headers.Accept.ParseAdd("application/json");
+            }
 
             HttpResponseMessage response;
             try
             {
-                response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                response = await _http.SendAsync(request,
+                    stream ? HttpCompletionOption.ResponseHeadersRead : HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -462,14 +557,15 @@ public sealed class RingApiClient : IDisposable
                 throw new RingApiException("Could not connect to the Ring servers.", null, null, ex);
             }
 
-            if (response.StatusCode == HttpStatusCode.Unauthorized && attempt == 0)
+            if (response.StatusCode == HttpStatusCode.Unauthorized && !refreshed)
             {
                 response.Dispose();
-                await RefreshTokensAsync(force: true, ct).ConfigureAwait(false);
+                refreshed = true;
+                await RefreshTokensAsync(force: true, accessToken, ct).ConfigureAwait(false);
                 continue;
             }
 
-            if ((int)response.StatusCode == 429 && attempt < 2)
+            if ((int)response.StatusCode == 429 && rateRetries++ < 2)
             {
                 var wait = response.Headers.RetryAfter?.Delta ?? TimeSpan.FromSeconds(10);
                 response.Dispose();
@@ -477,7 +573,7 @@ public sealed class RingApiClient : IDisposable
                 continue;
             }
 
-            if ((int)response.StatusCode >= 500 && attempt < 1)
+            if ((int)response.StatusCode >= 500 && serverRetries++ < 1)
             {
                 response.Dispose();
                 await Task.Delay(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
@@ -503,10 +599,12 @@ public sealed class RingApiClient : IDisposable
             return;
         }
 
-        await RefreshTokensAsync(force: false, ct).ConfigureAwait(false);
+        await RefreshTokensAsync(force: false, null, ct).ConfigureAwait(false);
     }
 
-    private async Task RefreshTokensAsync(bool force, CancellationToken ct)
+    /// <param name="rejectedToken">The access token Ring rejected. If it was already replaced
+    /// by a concurrent request, refreshing again would only waste a rotation.</param>
+    private async Task RefreshTokensAsync(bool force, string? rejectedToken, CancellationToken ct)
     {
         await _refreshLock.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -516,10 +614,42 @@ public sealed class RingApiClient : IDisposable
                 return;
             }
 
-            var refreshed = await _auth.RefreshAsync(_tokens.RefreshToken, ct).ConfigureAwait(false);
+            if (force && rejectedToken is not null && rejectedToken != _tokens.AccessToken)
+            {
+                return;
+            }
+
+            // Not tied to the caller: a short snapshot timeout must not abort a rotation that
+            // Ring may already have applied, which would leave a token that no longer works.
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            RingTokens refreshed;
+
+            try
+            {
+                refreshed = await _auth.RefreshAsync(_tokens.RefreshToken, timeout.Token).ConfigureAwait(false);
+            }
+            catch (RingAuthException ex) when (ex.StatusCode is 400 or 401 &&
+                                               RefreshTokenFallback?.Invoke() is { Length: > 0 } saved &&
+                                               saved != _tokens.RefreshToken)
+            {
+                refreshed = await _auth.RefreshAsync(saved, timeout.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+            {
+                throw new RingAuthException("Ring did not answer the session refresh in time.");
+            }
+
             _tokens = refreshed;
             _sessionCreated = false;
-            TokensRefreshed?.Invoke(this, refreshed);
+
+            try
+            {
+                TokensRefreshed?.Invoke(this, refreshed);
+            }
+            catch
+            {
+                // Persisting is the handler's job; the new tokens are valid either way.
+            }
         }
         finally
         {

@@ -147,7 +147,14 @@ public sealed class SessionStore
                 return null;
             }
 
-            var key = GetOrCreateKey();
+            // Never create a key here: a new key could not decrypt this payload anyway, and
+            // it would overwrite the right one if it was only temporarily unreadable.
+            var key = ReadKey();
+            if (key is null)
+            {
+                return null;
+            }
+
             var nonce = buffer.AsSpan(0, 12);
             var tag = buffer.AsSpan(12, 16);
             var cipher = buffer.AsSpan(28);
@@ -163,22 +170,31 @@ public sealed class SessionStore
         }
     }
 
-    private byte[] GetOrCreateKey()
+    private byte[]? ReadKey()
     {
+        if (!File.Exists(KeyPath))
+        {
+            return null;
+        }
+
         try
         {
-            if (File.Exists(KeyPath))
-            {
-                var existing = Convert.FromBase64String(File.ReadAllText(KeyPath).Trim());
-                if (existing.Length == 32)
-                {
-                    return existing;
-                }
-            }
+            var existing = Convert.FromBase64String(File.ReadAllText(KeyPath).Trim());
+            return existing.Length == 32 ? existing : null;
         }
-        catch
+        catch (FormatException)
         {
-            // Regenerate a broken key file.
+            return null;
+        }
+    }
+
+    private byte[] GetOrCreateKey()
+    {
+        // Read errors propagate: replacing a key that exists but could not be read right now
+        // would make the saved session undecryptable.
+        if (ReadKey() is { } existing)
+        {
+            return existing;
         }
 
         var key = RandomNumberGenerator.GetBytes(32);
@@ -204,22 +220,12 @@ public sealed class SessionStore
         }
     }
 
+    /// <summary>
+    /// Atomic (a crash while Ring rotates the token must not destroy the session) and created
+    /// with 0600 on Unix, so the secret is never readable by others, even briefly.
+    /// </summary>
     private static void WritePrivateFile(string path, string contents)
-    {
-        File.WriteAllText(path, contents);
-
-        if (!OperatingSystem.IsWindows())
-        {
-            try
-            {
-                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-            }
-            catch
-            {
-                // Best effort on filesystems without Unix permissions.
-            }
-        }
-    }
+        => AtomicFile.WriteAllText(path, contents, ownerOnly: true);
 
     private static void TryDelete(string path)
     {
