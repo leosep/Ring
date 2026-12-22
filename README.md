@@ -6,7 +6,7 @@ NVR and control panel for **Ring** cameras and doorbells, featuring:
 - **Headless CLI + daemon for Linux**: 24/7 or event-based recording, segment rotation, retention, and `systemd` service.
 - **Shared engine** (`RingControl.Core`) that records H.264 directly to **fragmented MP4** without ffmpeg or native dependencies.
 
-> ⚠️ **Notice**: Ring does not offer a public API. RingControl uses the same private API as the official app and projects like `ring-client-api` / `python-ring-doorbell`. Ring may change or block access at any time. Use only with your own account.
+> **Notice**: Ring does not offer a public API. RingControl uses the same private API as the official app and projects like `ring-client-api` / `python-ring-doorbell`. Ring may change or block access at any time. Use only with your own account.
 
 ---
 
